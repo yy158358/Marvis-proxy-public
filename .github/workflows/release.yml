@@ -55,7 +55,8 @@ jobs:
           cd dist
           rm -rf unz && mkdir unz
           tar -xzf "marvis-proxy-${VER}.tar.gz" -C unz
-          (cd unz && zip -qr "../marvis-proxy-${VER}.zip" "marvis-proxy-${VER}")
+          # 包内顶层就是 ./（不是 marvis-proxy-<ver>/ 目录），所以直接压 unz 里的内容
+          (cd unz && zip -qr "../marvis-proxy-${VER}.zip" .)
           sha256sum "marvis-proxy-${VER}.tar.gz" "marvis-proxy-${VER}.zip" > SHA256SUMS
           cat SHA256SUMS
           ls -l
