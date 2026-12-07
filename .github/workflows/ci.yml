@@ -25,6 +25,8 @@ on:
       - ".github/workflows/ci.yml"
   pull_request:
   workflow_dispatch:
+  # 供 release.yml 在发布前整包复用：测试不全绿就不打包、不发布。
+  workflow_call:
 
 permissions:
   contents: read
