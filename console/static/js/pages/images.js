@@ -8,6 +8,25 @@ import { api, h, esc, fmtInt, toast, toastError, openModal, closeModal } from '.
 
 const PAGE = 60;
 
+// 图片下载走 /files/，要 client key（<img> 带不了头），所以统一 fetch 成 blob。
+// 同一张图只取一次；列表刷新时统一 revoke，别把内存漏在那儿。
+const urls = new Map();
+const picUrl = (img) => {
+  if (!urls.has(img.id)) {
+    urls.set(img.id, api.blob(img.url).catch((e) => { urls.delete(img.id); throw e; }));
+  }
+  return urls.get(img.id);
+};
+const dropUrls = () => {
+  urls.forEach((p) => p.then((u) => URL.revokeObjectURL(u)).catch(() => {}));
+  urls.clear();
+};
+const broken = (el) => {
+  const im = el.querySelector('img');
+  if (im) { im.removeAttribute('src'); im.alt = '加载失败'; }
+  el.classList.add('is-broken');
+};
+
 const fmtSize = (n) => {
   const v = Number(n) || 0;
   if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB';
@@ -28,9 +47,9 @@ function card(img, onDelete) {
   const left = daysLeft(img.expires);
   const soon = left <= 7;
   const el = h(`<article class="img-card">
-    <a class="img-thumb" href="${esc(img.url)}" target="_blank" rel="noreferrer">
-      <img loading="lazy" src="${esc(img.url)}" alt="${esc(img.prompt.slice(0, 40))}">
-    </a>
+    <div class="img-thumb" role="button" tabindex="0" title="点击预览">
+      <img loading="lazy" alt="${esc(img.prompt.slice(0, 40))}">
+    </div>
     <div class="img-body">
       <p class="img-prompt" title="${esc(img.prompt)}">${esc(img.prompt || '（无提示词）')}</p>
       <div class="img-meta">
@@ -45,6 +64,21 @@ function card(img, onDelete) {
       <button class="btn btn-xs btn-danger" type="button" data-del>删除</button>
     </div>
   </article>`);
+  const thumb = el.querySelector('.img-thumb');
+  const im = thumb.querySelector('img');
+  picUrl(img).then((u) => { im.src = u; }).catch(() => broken(thumb));
+  const preview = () => picUrl(img).then((u) => {
+    openModal({
+      title: img.prompt ? img.prompt.slice(0, 60) : '预览',
+      body: h(`<div class="stack" style="gap:8px">
+        <img src="${u}" alt="" style="max-width:100%;border:1px solid var(--rule);border-radius:6px">
+        <p style="margin:0;font-size:12px;color:var(--ink-3)">${esc(img.size || '—')} · ${fmtSize(img.bytes)} · ${fmtTime(img.created)}</p>
+      </div>`),
+      actions: [{ label: '关闭', onClick: closeModal }],
+    });
+  }).catch((e) => toastError(e));
+  thumb.addEventListener('click', preview);
+  thumb.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); preview(); } });
   el.querySelector('[data-del]').addEventListener('click', () => onDelete(img, el));
   return el;
 }
@@ -96,11 +130,13 @@ export default {
       setText('n-note', q ? '筛选结果' : 'data/files/ 全部');
     }
 
-    function askDelete(img, el) {
+    async function askDelete(img, el) {
+      let u = '';
+      try { u = await picUrl(img); } catch (_) { /* 图坏了也能删 */ }
       openModal({
         title: '删除这张图？',
         body: h(`<div class="stack" style="gap:8px">
-          <img src="${esc(img.url)}" alt="" style="max-width:100%;border:1px solid var(--rule);border-radius:6px">
+          ${u ? `<img src="${u}" alt="" style="max-width:100%;border:1px solid var(--rule);border-radius:6px">` : ''}
           <p style="margin:0;font-size:12.5px;color:var(--ink-2)">${esc(img.prompt || '')}</p>
           <p style="margin:0;font-size:12px;color:var(--ink-3)">文件会从磁盘删掉，记录一并删除，不能恢复。</p>
         </div>`),
@@ -136,6 +172,7 @@ export default {
         const data = await api.get(`/admin/images?q=${encodeURIComponent(q)}&limit=${PAGE}&offset=${append ? offset : 0}`);
         if (!append) {
           grid.innerHTML = '';
+          dropUrls();
           offset = 0;
         }
         total = Number(data.total) || 0;

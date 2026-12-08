@@ -59,6 +59,24 @@ export const api = {
   // body 传 undefined = 完全不发请求体。
   // 有些服务端分支压根不读 body（备份/清理/key 动作），发了也白丢。
   post: (path, body, headers) => request('POST', path, body, headers),
+  // 取二进制（图片）：<img src> 带不了鉴权头，先 fetch 成 blob 再换 object URL。
+  async blob(path, headers) {
+    const h = Object.assign({}, headers || {});
+    if (store.adminToken) h['X-Admin-Token'] = store.adminToken;
+    let res;
+    try {
+      res = await fetch(path, { headers: h });
+    } catch (e) {
+      throw new ApiError(0, '连不上服务：' + (e && e.message ? e.message : '网络错误'), null);
+    }
+    if (!res.ok) {
+      if (res.status === 401) window.dispatchEvent(new CustomEvent('marvis:unauthorized'));
+      let msg = 'HTTP ' + res.status;
+      try { const d = await res.json(); msg = d.error || d.message || msg; } catch (_) { /* 非 JSON */ }
+      throw new ApiError(res.status, msg, null);
+    }
+    return URL.createObjectURL(await res.blob());
+  },
 };
 
 /* ---------------- 文本安全 ---------------- */

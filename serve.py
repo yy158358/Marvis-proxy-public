@@ -663,12 +663,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny_key()
                 return self._json(200, openai_api.image_task(self.ctx, path[len("/v1/images/tasks/"):]))
             if path.startswith("/files/"):
-                # 产物下载：<img src> 带不了头，所以额外支持 ?key=
+                # 产物下载：<img src> 带不了头，所以额外支持 ?key=；
+                # 控制台是管理员在看，带 X-Admin-Token（或本机免鉴权）也放行。
                 q_ok = self._key_from_query(u.query)
                 if q_ok is None:
                     self._client_key()
                     q_ok = self.client_ok
-                if not q_ok:
+                if not q_ok and not self._admin_ok():
                     return self._deny_key()
                 return self._file(path[len("/files/"):])
             if path == "/admin/sanitize":
