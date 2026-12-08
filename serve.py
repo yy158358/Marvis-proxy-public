@@ -11,12 +11,14 @@
     GET  /                             控制台（/、/index.html、/console*、/favicon.ico）
     GET  /files/<name>                 产物下载（先 basename，防路径穿越）
     GET  /v1/images/tasks/<id>         图片任务轮询
+    GET  /v1/responses/<id>            Responses 检索（只认本进程记过的 id）
 
   对话
     POST /v1/chat/completions          OpenAI 兼容，支持 stream
     POST /v1/messages                  Anthropic Messages 兼容
     POST /v1/messages/count_tokens     只数 token，不打上游
     POST /v1/images/generations        出图
+    POST /v1/responses                 OpenAI Responses 兼容（文本 / 工具子集）
 
   接线口（会改写 ~/.claude、~/.codex、dsh、zcode 的配置）
     GET  /v1/wire/<action>             只读：agents/status/models/usage/recent/keys/health
@@ -45,6 +47,8 @@
     GET  /admin/wallet                 上游额度
     GET  /admin/log?file=&tail=N       读日志尾巴（file 只允许 logs/ 下的 *.log，默认 serve.log/200 行）
     GET  /admin/live                   在途请求 + 最近 5 秒 token 增长快照（给控制台轮询）
+    GET  /admin/images                 生图产物清单（分页 / 搜索 / 占用）
+    POST /admin/images/<id>/delete     删一张图（文件 + 记录）
     GET  /admin/backups                备份列表
     POST /admin/backup                 立刻备份一次
     POST /admin/refresh-ahead          提前刷新即将到期的号
@@ -75,6 +79,7 @@ import api.admin as admin_api
 import api.anthropic as anthropic_api
 import api.keys as keys_api
 import api.openai as openai_api
+import api.responses as responses_api
 import api.wire as wire_api
 from cap import wallet as wallet_cap
 from core.backup import make_backup, start_backup_thread
@@ -641,6 +646,13 @@ class Handler(BaseHTTPRequestHandler):
                 body = {k: (v or [None])[0] for k, v in qs.items()}
                 status, payload = wire_api.handle(self.ctx, action, body)
                 return self._json(status, payload)
+            if path.startswith("/v1/responses/"):
+                # Responses 的检索；只认本进程记过的 id
+                rid = path[len("/v1/responses/"):]
+                self._client_key()
+                if not getattr(self, "client_ok", True):
+                    return self._deny_key()
+                return self._json(200, responses_api.retrieve(self.ctx, rid))
             if path.startswith("/v1/images/tasks/"):
                 # 建过 key 之后这里也要校验（可用 ?key= 传，方便直接贴 status_url）
                 q_ok = self._key_from_query(u.query)
@@ -695,6 +707,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, live.snapshot())
+            if path == "/admin/images":
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                qs = parse_qs(u.query)
+                got = admin_api.images_list(
+                    self.ctx,
+                    q=(qs.get("q") or [""])[0],
+                    limit=(qs.get("limit") or ["60"])[0],
+                    offset=(qs.get("offset") or ["0"])[0])
+                return self._json(200, got)
             if path == "/admin/backups":
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
@@ -806,6 +828,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {"ok": False, "error": "not found: " + path})
             if path == "/v1/chat/completions":
                 return self._chat()
+            if path == "/v1/responses":
+                return self._responses()
             if path == "/v1/messages":
                 return self._messages()
             if path == "/v1/messages/count_tokens":
@@ -859,6 +883,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, admin_api.probe_all(self.ctx, self._body()))
+            if path.startswith("/admin/images/"):
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                rest = path[len("/admin/images/"):]
+                if rest.endswith("/delete"):
+                    return self._json(200, admin_api.image_delete(self.ctx, rest[:-len("/delete")]))
+                return self._json(404, {"error": "not found: " + path})
             if path.startswith("/admin/accounts/"):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
@@ -936,6 +967,47 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             try:
                 gen.close()           # 显式收尾：取消上游读取 + 归还并发名额
+            except Exception:
+                pass
+
+    # ---------- OpenAI Responses ----------
+    def _responses(self):
+        body = self._body()
+        client_key = self._client_key()
+        if not getattr(self, "client_ok", True):
+            return self._deny_key()
+        if self.ctx["config"].get("debug_requests"):
+            try:
+                d = self.ctx["data_dir"]
+                with open(os.path.join(d, "req-last.json"), "w", encoding="utf-8") as f:
+                    json.dump({"at": time.time(), "path": "/v1/responses", "body": body},
+                              f, ensure_ascii=False)
+            except Exception as e:
+                sys.stderr.write("[debug] dump 失败: %s\n" % e)
+        kind, payload = responses_api.create(self.ctx, body, client_key)
+        if kind == "json":
+            return self._json(200, payload)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Marvis-Provider", provider_name(self.ctx))
+        if getattr(self, "req_id", ""):
+            self.send_header("X-Request-Id", self.req_id)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            for chunk in payload:
+                self.wfile.write(chunk.encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            traceback.print_exc()
+        finally:
+            try:
+                payload.close()
             except Exception:
                 pass
 

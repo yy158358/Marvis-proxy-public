@@ -9,6 +9,7 @@ import accounts from './pages/accounts.js';
 import usage from './pages/usage.js';
 import agent from './pages/agent.js';
 import keys from './pages/keys.js';
+import images from './pages/images.js';
 import logs from './pages/logs.js';
 
 const ROUTES = [
@@ -16,6 +17,7 @@ const ROUTES = [
   { id: 'accounts', label: '账号池', en: 'Accounts', page: accounts },
   { id: 'usage', label: '用量', en: 'Traffic', page: usage },
   { id: 'agent', label: 'Agent', en: 'Agents', page: agent },
+  { id: 'images', label: '图片', en: 'Images', page: images },
   { id: 'keys', label: '密钥', en: 'Keys', page: keys },
   { id: 'logs', label: '日志', en: 'Logs', page: logs },
 ];

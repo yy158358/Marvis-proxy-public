@@ -60,6 +60,20 @@ curl http://127.0.0.1:8088/v1/images/generations \
 `size` 可以写 `1024`（正方形，走白名单）或 `1024x768`（非正方形，每边 256–2048，长短边不超过 3:1）。
 `wait: false` 时返回任务 id，用 `/v1/images/tasks/<id>` 查进度。
 
+生成的图可以在控制台「图片」页按时间浏览、搜索、单张删除；保留天数由 `artifact_keep_days`（默认 30）决定。
+
+OpenAI Responses 协议（新版 SDK / agent 会用它）：
+
+```sh
+curl http://127.0.0.1:8088/v1/responses \
+  -H "Authorization: Bearer mvk_你的key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4-1-flash-261017","input":"用一句话介绍你自己","stream":true}'
+```
+
+支持 `input` 字符串或条目数组、`instructions`、`tools` / `tool_choice`、`text.format`、`previous_response_id`。
+明确不支持的：`store` 落盘、`background`、音频 / 文件输入；`previous_response_id` 只存在进程内存里，重启即失效。
+
 </details>
 
 ## 风控须知
@@ -78,11 +92,12 @@ curl http://127.0.0.1:8088/v1/images/generations \
 |---|---|
 | 对话 | `/v1/chat/completions`：流式与非流式、多轮、tools / function calling、推理字段 |
 | Anthropic 兼容 | `/v1/messages`、`/v1/messages/count_tokens`，可直接接 Claude 风格客户端 |
+| Responses 兼容 | `/v1/responses`：文本与 function calling 子集，流式事件齐全，`previous_response_id` 可在同进程内续接 |
 | 模型清单 | `/v1/models`：对外名字、上下文与输出上限、能力标记 |
 | 文生图 | `/v1/images/generations`：同步或异步，支持正方形与非正方形尺寸，结果落到本地文件 |
 | 多账号池 | 加号、启用/禁用、并发上限、每号额度；同一时刻只用一个「在岗」号，不自动轮换 |
 | 用量统计 | 请求量、token、消耗点数、延迟分位，按天 / 模型 / 账号切分 |
-| Web 控制台 | 概览、账号池、用量、Agent（智能体 + 模型）、密钥、日志 |
+| Web 控制台 | 概览、账号池、用量、图片、Agent（智能体 + 模型）、密钥、日志 |
 | 文本护栏 | `sanitize.json` 里的规则，热加载，用来改写会被上游拒绝的固定句式 |
 | 全本地 | 配置、数据库、日志、生成的文件都在本机，不外发 |
 

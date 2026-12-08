@@ -942,6 +942,79 @@ def _uskey_brief():
     return out
 
 
+def images_list(ctx, q="", limit=60, offset=0):
+    """控制台「图片」页：生图产物清单（分页 + 关键词 + 占用统计）。"""
+    store = ctx["store"]
+    files_dir = ctx["files_dir"]
+    where = "WHERE file IS NOT NULL AND file <> ''"
+    args = []
+    q = (q or "").strip()
+    if q:
+        where += " AND (prompt LIKE ? OR model LIKE ? OR id LIKE ?)"
+        args += ["%" + q + "%"] * 3
+    row = store.q1("SELECT COUNT(*) AS n FROM tasks " + where, tuple(args))
+    total = int(row["n"] if row else 0)
+    limit = max(1, min(int(limit or 60), 200))
+    offset = max(0, int(offset or 0))
+    rows = store.q(
+        "SELECT id,prompt,model,size,file,state,created_at,error FROM tasks " + where +
+        " ORDER BY created_at DESC LIMIT ? OFFSET ?", tuple(list(args) + [limit, offset]))
+    keep = int(ctx["config"].get("artifact_keep_days") or 30)
+    items, page_bytes = [], 0
+    for r in rows:
+        p = os.path.join(files_dir, os.path.basename(r["file"]))
+        try:
+            size_bytes = os.path.getsize(p)
+        except OSError:
+            size_bytes = 0
+        page_bytes += size_bytes
+        created = float(r["created_at"] or 0)
+        items.append({
+            "id": r["id"],
+            "prompt": r["prompt"] or "",
+            "model": r["model"] or "",
+            "size": r["size"] or "",
+            "url": "/files/" + r["file"],
+            "file": r["file"],
+            "bytes": size_bytes,
+            "created": int(created),
+            "expires": int(created + keep * 86400),
+            "state": r["state"],
+            "error": r["error"] or None,
+        })
+    # 目录总占用（含还没写进库的残片），比逐行相加更接近磁盘实际
+    total_bytes = 0
+    if os.path.isdir(files_dir):
+        for name in os.listdir(files_dir):
+            try:
+                fp = os.path.join(files_dir, name)
+                if os.path.isfile(fp):
+                    total_bytes += os.path.getsize(fp)
+            except OSError:
+                pass
+    return {"items": items, "total": total, "offset": offset, "limit": limit,
+            "page_bytes": page_bytes, "total_bytes": total_bytes, "keep_days": keep}
+
+
+def image_delete(ctx, task_id):
+    """删一张图：先删文件再删记录。文件名只取 basename，杜绝 ../。"""
+    store = ctx["store"]
+    row = store.q1("SELECT id,file FROM tasks WHERE id=?", (task_id,))
+    if row is None:
+        raise AdminError(404, "没有这张图：%s" % task_id)
+    removed = False
+    if row["file"]:
+        p = os.path.join(ctx["files_dir"], os.path.basename(row["file"]))
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+                removed = True
+        except OSError as e:
+            raise AdminError(500, "删文件失败：%s" % e)
+    store.x("DELETE FROM tasks WHERE id=?", (task_id,))
+    return {"ok": True, "id": task_id, "file_removed": removed}
+
+
 def cleanup(ctx):
     """清理过期产物与过期记录。手动接口和后台清理线程跑的是同一段代码。"""
     keep = int(ctx["config"].get("artifact_keep_days") or 30)
