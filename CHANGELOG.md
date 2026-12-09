@@ -2,6 +2,37 @@
 
 按「对外可见的行为」记，不记内部重构细节。倒序。
 
+## 0.3.6 — 2026-12-10
+
+**协议面**
+
+- `/v1/models` 增加 `ETag` / `If-None-Match` 304 协商缓存；新增 `/v1/models/<id>` 单模型详情，传别名时响应头回 `X-Marvis-Resolved-From`。
+- `/v1` 的错误统一成结构化错误体：OpenAI 形状 `{"error":{message,type,code,param}}`，`/v1/messages*` 用 Anthropic 形状 `{"type":"error","error":{...}}`；500 只回「服务内部错误（request_id=…）」，细节留在日志。
+- 未实现的端点（`/v1/embeddings`、`/v1/moderations`、`/v1/completions`、`/v1/audio/*`）返回 501 `not_implemented`，不再 404 让人误以为路径写错。
+- 新增 OpenAI Responses 子集：`POST /v1/responses`（文本 / 工具 / 流式）与 `GET /v1/responses/<id>`。
+
+**生图**
+
+- 控制台「图片」页可直接生图：提示词 + 尺寸（默认「随机」，即不写尺寸由上游决定）、在途进度、取消、失败重试、再来一张、批量删除、全屏预览。
+- 尺寸留空即随机，任务完成后回填上游实际返回的宽高；`size` 传 `random` / `auto` / `随机` 等价。
+- 取消边界：`queued` 撤回不产生调用；`submitted` / `working` 只能本地放弃，用量记「结果未知」。
+
+**运行期**
+
+- 上游 HTTPS 连接复用（按账号分池、最多 3 条空闲、45 秒过期），省掉每次 80–150ms 的握手。
+- 分段计时落库：`usage.pick_ms` / `connect_ms`，日志打一行 `[timing]`；`/health` 增加 `upstream_pool`。
+- 关掉 Nagle（`Server.disable_nagle_algorithm`）。
+- 版本号只认 `VERSION` 文件（`core/version.py`），不再各处写死。
+- 模型表改为模板：发布包只带 `models.example.json`，首次启动自动生成 `models.json`，升级不覆盖。
+
+**模型**
+
+- 新增 `hy4`（视觉 + 推理）与 `deepseek-v4-pro`（slot `memory-episode-rewrite`）两个对外模型名，均可传别名。
+
+**安全**
+
+- 删掉 CI 里的真机 `qimei36` 默认值与开发者本机绝对路径，README/第三方声明补齐上游归属。
+
 ## 0.3.1 — 2026-12-02
 
 **部署**
