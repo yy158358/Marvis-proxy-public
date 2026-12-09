@@ -12,6 +12,7 @@
 并发限制仍然生效：单号最多 ``account_max_concurrency`` 个在途请求，打满就报 503
 （不换号）。
 """
+import sys
 import json
 import os
 import threading
@@ -183,6 +184,13 @@ class Pool(object):
         cap = int(self.config.get("account_max_concurrency") or 0)
         return cap > 0 and self.inflight(acc_id) >= cap
 
+    def over_limit(self, acc_id):
+        """这个号是不是只是「并发打满」——用来区分 429（退避可重试）与 503（号坏了）。"""
+        try:
+            return self._over_limit(int(acc_id))
+        except Exception:
+            return False
+
     def pick(self, client_key="", session_id=None, respect_limit=False, exclude=None):
         """返回在岗号那一行，或 None。
 
@@ -205,11 +213,27 @@ class Pool(object):
 
     # ---------- 反馈（只记次数，不参与选号） ----------
     def on_success(self, account_id):
-        self.store.x("UPDATE accounts SET ok_count=ok_count+1, fail_count=0 WHERE id=?", (account_id,))
+        # 成功就把连续 401 计数清零：偶发一次 401 不该在每小时窗口里累积成 expired。
+        self.store.x("UPDATE accounts SET ok_count=ok_count+1, fail_count=0, auth_fails=0 WHERE id=?",
+                     (account_id,))
 
     def on_unauthorized(self, account_id):
-        """401（登录态过期）：只记一次失败。不冷却、不降权、不换号——换号是人的事。"""
-        self.store.x("UPDATE accounts SET fail_count=fail_count+1 WHERE id=?", (account_id,))
+        """401（登录态过期）：记一次失败，连续够多次就把号标成 expired。
+
+        不冷却、不降权、不换号——换号/重新登录是人的事，这里只是让控制台把
+        「这个号必须重新加」显示出来，而不是一直 active 但每次请求都 401。
+        """
+        self.store.x(
+            "UPDATE accounts SET fail_count=fail_count+1, auth_fails=auth_fails+1 WHERE id=?",
+            (account_id,))
+        limit = int(self.config.get("auth_fail_limit") or 3)
+        row = self.store.q1("SELECT auth_fails, status FROM accounts WHERE id=?", (account_id,))
+        if row is not None and int(row["auth_fails"] or 0) >= limit and row["status"] == "active":
+            self.set_status(account_id, "expired",
+                            "连续 %d 次 401，登录态已失效，请重新加号" % int(row["auth_fails"]))
+            self.store.x("UPDATE accounts SET auth_fails=0 WHERE id=?", (account_id,))
+            sys.stderr.write("[pool] 账号 #%d 连续 %d 次 401，已标记 expired（需重新登录）\n"
+                             % (account_id, limit))
 
     def on_throttled(self, account_id):
         """429：记一次失败。返回 0 表示不再有「冷却秒数」这个概念（调用方只用它写日志）。"""
@@ -246,7 +270,8 @@ class Pool(object):
     def save_refreshed(self, account_id, info):
         self.store.x(
             "UPDATE accounts SET access_token=?, refresh_token=COALESCE(NULLIF(?,''),refresh_token),"
-            " refreshed_at=?, expires_in=?, weight=MAX(weight,80), cooldown_until=0 WHERE id=?",
+            " refreshed_at=?, expires_in=?, weight=MAX(weight,80), cooldown_until=0, auth_fails=0"
+            " WHERE id=?",
             (info["access_token"], info.get("refresh_token", ""), now(),
              int(info.get("expires_in") or 0), account_id))
 

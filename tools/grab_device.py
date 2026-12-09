@@ -54,7 +54,6 @@ def default_roots():
         os.path.expanduser("~/AppData/Local"),
         "/sdcard/Android/data/com.tencent.android.marvis",
         "/sdcard/Android/data/com.tencent.marvis",
-        "/sdcard/marvis-proxy",
         "/data/data/com.tencent.android.marvis",
     ]
     # wine / 交叉环境
@@ -82,9 +81,9 @@ def client_roots():
         os.path.expanduser("~/.marvis"),
         "/sdcard/Android/data/com.tencent.android.marvis",
         "/sdcard/Android/data/com.tencent.marvis",
-        "/sdcard/marvis-proxy/data",
         "/data/data/com.tencent.android.marvis",
     ]
+    cand += glob.glob("/sdcard/*/marvis-proxy/data")
     cand += glob.glob(os.path.expanduser("~/.wine/drive_c/users/*/AppData/Local/Marvis"))
     out, seen = [], set()
     for p in cand:

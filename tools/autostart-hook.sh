@@ -1,5 +1,5 @@
 # 登录 shell 时自动拉起马维斯反代（幂等、后台、不阻塞）
-# 由 marvis-proxy/run.sh autostart 生成，安装位置：<工程目录>
+# 由 marvis-proxy/run.sh autostart 生成，安装位置由 @@MP@@ 占位符在安装时替换
 MP=@@MP@@
 
 # 整个检查放到后台子 shell：/sdcard 晚挂载时按秒重试 30 次，绝不阻塞 login shell。

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """对外 OpenAI 兼容层：/v1/models、/v1/chat/completions。"""
 import json
+import threading
 import socket
 import sys
 import time
@@ -39,13 +40,16 @@ def _is_net_error(exc):
 
 
 class ApiError(Exception):
-    def __init__(self, status, message, code="", type_="invalid_request_error", param=None):
+    def __init__(self, status, message, code="", type_="invalid_request_error", param=None,
+                 headers=None):
         Exception.__init__(self, message)
         self.status = status
         self.message = message
         self.code = code or type_
         self.type = type_
         self.param = param
+        # 额外响应头（目前只有 429 的 Retry-After 用），由 serve.py 的 _json 原样带出去
+        self.headers = headers or {}
 
     def payload(self):
         return {"error": {"message": self.message, "type": self.type,
@@ -147,9 +151,35 @@ def models_payload(models, probe=None):
         data.append(item)
     out = {"object": "list", "data": data}
     if probed:
-        out["slot_probe"] = {"at": probed_at, "account": (probe or {}).get("account") or {},
+        out["slot_probe"] = {"at": probed_at, "auto": bool((probe or {}).get("auto")),
+                             "account": (probe or {}).get("account") or {},
                              "slots": probed}
     return out
+
+
+def model_detail(models, probe, name):
+    """单个模型详情：先按 id 精确匹配，再按 alt_ids 大小写不敏感匹配。
+
+    返回 (对象, 实际命中的写法)。对象与 /v1/models 列表里的完全一致——
+    详情接口不该凭空多出字段，否则客户端缓存两份不同形状的同名模型。
+    槽位名不在这里放行：槽位是内部路由概念，不是对外模型 id。
+    """
+    name = (name or "").strip()
+    if not name:
+        raise ApiError(404, "模型不存在：（空）", "model_not_found", param="model")
+    pack = models_payload(models, probe)
+    data = pack.get("data") or []
+    for item in data:
+        if item.get("id") == name:
+            return item, ""
+    low = name.lower()
+    for item in data:
+        for alt in item.get("alt_ids") or []:
+            if str(alt).lower() == low:
+                return item, name
+    known = ", ".join([i.get("id") or "" for i in data])
+    raise ApiError(404, "模型不存在：%s（可用：%s）" % (name, known),
+                   "model_not_found", param="model")
 
 
 # ---------------- 续期 ----------------
@@ -191,7 +221,7 @@ def _code_of(raw):
         return ""
 
 
-def _classify(ctx, acc, status, raw):
+def _classify(ctx, acc, status, raw, payload=None):
     """把上游错误映射成对外错误，并按规则给账号打分。"""
     code = msg = ""
     try:
@@ -201,6 +231,24 @@ def _classify(ctx, acc, status, raw):
         msg = (raw or b"")[:200].decode("utf-8", "replace")
     if status != 200:
         sys.stderr.write("[upstream] status=%s code=%s msg=%s\n" % (status, code, (msg or "")[:160]))
+        # 400 只回一句 invalid parameter，光看这句查不出是哪块参数被拒。
+        # 这里只记请求形状（消息数、有没有图、图多大、带了哪些键），不落内容，
+        # 既能定位又不会把提示词和图片写进日志。
+        if status == 400 and isinstance(payload, dict):
+            msgs = payload.get("messages") or []
+            n_img, img_bytes = 0, 0
+            for m in msgs:
+                c = m.get("content")
+                if isinstance(c, list):
+                    for part in c:
+                        if isinstance(part, dict) and part.get("type") == "image_url":
+                            n_img += 1
+                            url = ((part.get("image_url") or {}).get("url") or "")
+                            if url.startswith("data:"):
+                                img_bytes += len(url.split(",", 1)[-1]) * 3 // 4
+            sys.stderr.write("[upstream] 400 shape: model=%s msgs=%d imgs=%d img_kb=%.0f keys=%s\n"
+                             % (payload.get("model"), len(msgs), n_img, img_bytes / 1024.0,
+                                ",".join(sorted(payload.keys()))))
         sys.stderr.flush()
     if status == 401:
         api = ApiError(401, msg or "登录态过期", code or "unauthorized", "authentication_error")
@@ -343,6 +391,27 @@ def _should_retry(ctx, raw, hdrs, cur_budget):
 
 
 # ---------------- 聊天 ----------------
+# ---------------- 分段计时（P3）----------------
+# 一次请求四段：取号 / 建连（含 TLS 握手）/ 首字节 / 总耗时。放在线程本地，因为
+# 同一个处理线程里 chat() 先跑、_record() 后落库，中间不跨线程。
+_TL = threading.local()
+
+
+def _timing_reset():
+    _TL.t = {}
+
+
+def _timing_set(**kw):
+    cur = getattr(_TL, "t", None)
+    if cur is None:
+        cur = _TL.t = {}
+    cur.update(kw)
+
+
+def _timing_get():
+    return dict(getattr(_TL, "t", None) or {})
+
+
 def chat(ctx, body, client_key):
     pool, config, models = ctx["pool"], ctx["config"], ctx["models"]
     slot, name = resolve_slot(models, body.get("model"))
@@ -372,19 +441,27 @@ def chat(ctx, body, client_key):
         kw.setdefault("stream_options", None)
         kw.pop("stream_options", None)
 
+    _timing_reset()
+    _t_pick = time.time()
     acc = pool.pick(client_key, session_id, respect_limit=True)
+    _timing_set(pick_ms=int((time.time() - _t_pick) * 1000), slot=slot)
     if acc is None:
         cid = pool.current_id()
+        if cid and pool.over_limit(cid):
+            # 在岗号只是「忙」，不是坏了：给 429 + Retry-After，客户端才会退避后重试。
+            # 以前这里统一报 503，客户端只会当成服务故障，不会等。
+            cap = int(config.get("account_max_concurrency") or 0)
+            raise ApiError(429, "在岗账号 #%d 并发已满（上限 %d）；客户端退避重试即可，"
+                                "不要自动换号" % (cid, cap),
+                           "account_busy", "rate_limit_error", headers={"Retry-After": "2"})
         if cid:
-            raise ApiError(503, "在岗账号 #%d 当前不可用（已停用/已失效/并发打满）；"
+            raise ApiError(503, "在岗账号 #%d 当前不可用（已停用或已失效）；"
                                 "不会自动换号，请在控制台「账号池」点切到此号"
                            % cid, "current_account_unavailable", "service_unavailable")
-            raise ApiError(503, "没有指定在岗账号，请先在控制台「账号池」选一个号",
-                           "no_active_account", "service_unavailable")
         # 区分「没有号」和「号都在忙」：前者要用户去加号，后者让客户端退避重试
         if pool.counts().get("active"):
             raise ApiError(429, "所有账号并发已满（account_max_concurrency），请稍后重试",
-                           "account_busy", "rate_limit_error")
+                           "account_busy", "rate_limit_error", headers={"Retry-After": "2"})
         raise ApiError(503, "账号池里没有可用账号，请先在 /admin/login/start 加号", "no_account", "service_unavailable")
     pool.acquire(acc["id"])
 
@@ -407,10 +484,12 @@ def chat(ctx, body, client_key):
     # 循环里处理四类重试：401 续期、403 护栏升级、403 风控补设备头、预算不足重算
     for attempt in range(1, 7):
         try:
+            meta = chat_cap.request_meta(slot)
             if want_stream:
-                resp = chat_cap.stream(acc, config, payload, ext=dev_ext,
-                                       meta=chat_cap.request_meta(slot))
+                resp = chat_cap.stream(acc, config, payload, ext=dev_ext, meta=meta)
                 st = getattr(resp, "status", 200)
+                _ti = meta.get("_timing") or {}
+                _timing_set(connect_ms=_ti.get("connect_ms"), reused=_ti.get("reused"))
                 if st != 200:
                     # 上游在建立流之前就拒了（403/401/429/5xx）：读原文按状态码分类
                     try:
@@ -452,7 +531,7 @@ def chat(ctx, body, client_key):
                         sys.stderr.flush()
                         time.sleep(1.0)
                         continue
-                    api, code, msg = _classify(ctx, acc, st, raw_err)
+                    api, code, msg = _classify(ctx, acc, st, raw_err, payload)
                     if st == 401:
                         pool.on_unauthorized(acc["id"])
                     elif st == 429:
@@ -469,8 +548,7 @@ def chat(ctx, body, client_key):
                     guard_cap.remember(ctx, grd_fp, grd_level)
                     guard_cap.note_ok()
                 return ("stream", name, slot, acc, resp, {"budget_raised": raised})
-            status, hdrs, raw, ms = chat_cap.call(acc, config, payload, ext=dev_ext,
-                                                  meta=chat_cap.request_meta(slot))
+            status, hdrs, raw, ms = chat_cap.call(acc, config, payload, ext=dev_ext, meta=meta)
         except Exception as e:
             pool.release(acc["id"])
             sys.stderr.write("[upstream] %s: %s | body_keys=%s\n" % (type(e).__name__, e, sorted(k for k in body)))
@@ -486,6 +564,8 @@ def chat(ctx, body, client_key):
                 continue
             raise ApiError(502, "连接上游失败：%s" % e, "upstream_unreachable", "server_error")
 
+        _ti = meta.get("_timing") or {}
+        _timing_set(connect_ms=_ti.get("connect_ms"), reused=_ti.get("reused"))
         if status == 200:
             if not want_stream and retried is None:
                 need, new_budget = _should_retry(ctx, raw, hdrs, kw.get("max_tokens"))
@@ -532,7 +612,7 @@ def chat(ctx, body, client_key):
                 if new_acc is not None:
                     acc = new_acc
                     continue
-        api, code, msg = _classify(ctx, acc, status, raw)
+        api, code, msg = _classify(ctx, acc, status, raw, payload)
         if status == 401:
             pool.on_unauthorized(acc["id"])
         elif status == 429:
@@ -721,18 +801,27 @@ def _cache_tokens(usage):
 
 
 def _record(ctx, client_key, name, slot, acc, usage, ms, stream, status, actual_model="", ttft_ms=0):
+    _tm = _timing_get()
     """落一条用量。`actual_model` 是上游响应头里的真名（Marvis-Actual-Model），
     `model` 只是客户端传进来的壳子名 —— 费用估算必须认前者，判断见 console/static/js/pricing.js。"""
     try:
         ctx["store"].x(
             "INSERT INTO usage(at,iso,model,slot,account_id,prompt_tokens,completion_tokens,"
-            "total_tokens,ms,stream,status,reasoning_tokens,actual_model,cache_tokens,ttft_ms)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "total_tokens,ms,stream,status,reasoning_tokens,actual_model,cache_tokens,ttft_ms,"
+            "pick_ms,connect_ms)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now(), iso(), name, slot, acc["id"], int(usage.get("prompt_tokens") or 0),
              int(usage.get("completion_tokens") or 0), int(usage.get("total_tokens") or 0),
              ms, 1 if stream else 0, status,
              int(((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0),
-             actual_model or "", _cache_tokens(usage), int(ttft_ms or 0)))
+             actual_model or "", _cache_tokens(usage), int(ttft_ms or 0),
+             int(_tm.get("pick_ms") or 0), int(_tm.get("connect_ms") or 0)))
+        if ms:
+            sys.stderr.write("[timing] slot=%s pick=%sms connect=%sms%s ttft=%sms total=%dms\n"
+                             % (slot, _tm.get("pick_ms", 0), _tm.get("connect_ms", 0),
+                                "（复用）" if _tm.get("reused") else "",
+                                ttft_ms or 0, ms))
+            sys.stderr.flush()
     except Exception:
         pass
 
@@ -766,7 +855,12 @@ def parse_size(size, allowed=None):
 
     allowed 为空时正方形也不查白名单（自检脚本会那样调）。
     """
-    raw = str(size or "1024").strip().lower().replace("*", "x")
+    raw = str(size if size is not None else "").strip().lower().replace("*", "x")
+    # 显式要「随机」：返回空串，下游不写尺寸，让上游自己挑。
+    if raw in ("random", "auto", "随机", "自动"):
+        return ""
+    if not raw:
+        raw = "1024"
     if "x" in raw:
         a, _, b = raw.partition("x")
         try:
@@ -813,7 +907,15 @@ def images_generation(ctx, body, client_key=""):
         sys.stderr.write("[image] model 归一化 %r -> %s（生图按 capabilityId 路由，模型名仅作标签）\n"
                          % (raw_model, model))
     tasks = ctx["tasks"]
-    items = [tasks.submit(prompt, str(size), client_key=client_key, model=model) for _ in range(n)]
+    try:
+        items = [tasks.submit(prompt, str(size), client_key=client_key, model=model)
+                 for _ in range(n)]
+    except Exception as e:
+        if e.__class__.__name__ == "TaskQueueFull":
+            raise ApiError(429, "%s；等前面几张跑完再提交" % e,
+                           "image_queue_full", "rate_limit_error",
+                           headers={"Retry-After": "10"})
+        raise
     task = items[0]
 
     if body.get("wait"):
@@ -844,7 +946,7 @@ def images_generation(ctx, body, client_key=""):
         "object": "image.generation.batch",
         "created": task["created"],
         "n": n,
-        "size": str(size),
+        "size": str(size) or "random",
         "model": model,
         "items": [{**t, "status_url": "/v1/images/tasks/" + t["id"]} for t in items],
     }

@@ -6,8 +6,12 @@
   · 请求 stream:false 时上游也可能回 SSE 文本（Content-Type: text/plain），必须按响应判断形态
   · 响应头 Marvis-Actual-Model / Marvis-Routed-Model / Marvis-Experiment-Id / X-Trace-Id 值得回显
 """
+import http.client
 import json
+import select
 import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -167,20 +171,183 @@ class _ErrResp(object):
         return False
 
 
-def open_request(account, config, payload, timeout=None, ext=None, meta=None):
-    t = timeout or config.get("http_timeout") or 180
-    req = urllib.request.Request(
-        CHAT, data=json.dumps(payload).encode(),
-        headers=headers(account, config, ext, meta=meta), method="POST")
+# ---------------- 上游连接池 ----------------
+# 上游是 HTTPS，新连接要花 80–150ms 握手（实测三次 81/85/149ms）。同一账号的请求
+# 复用一条 keep-alive 连接，短请求能少掉这段固定开销。
+# 注意：连接一次只能给一个请求用，所以「取出即独占、用完归还」；复用前先探活，
+# 探到半关或残留数据就丢掉重连。POST 不做「发一半再重试」——那等于让模型再答一遍。
+_SSL_CTX = ssl.create_default_context()
+_POOL = {}
+_POOL_LOCK = threading.Lock()
+_POOL_MAX_IDLE = 3
+_POOL_IDLE_SEC = 45.0
+
+
+def pool_stats():
+    """给 /health 看的：池里有几个账号、几条空闲连接。"""
+    with _POOL_LOCK:
+        return {"accounts": len(_POOL), "idle": sum(len(v) for v in _POOL.values())}
+
+
+def _acc_id(account):
     try:
-        return urllib.request.urlopen(req, timeout=t)
-    except urllib.error.HTTPError as e:
-        # 上游 4xx/5xx：不抛，交给上层按状态码分类（403/401/429 都要能看到原文）
-        return _ErrResp(e)
+        return account["id"]
+    except Exception:
+        return None
+
+
+def _conn_alive(conn):
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        if not readable:
+            return True
+        # 可读却还没人问：要么对端关了（b""），要么残留了上一轮的尾巴。两种都不能用。
+        return sock.recv(1, socket.MSG_PEEK) != b""
+    except Exception:
+        return False
+
+
+def _take_conn(aid):
+    now = time.time()
+    dead = []
+    with _POOL_LOCK:
+        lst = _POOL.get(aid) or []
+        while lst:
+            conn, at = lst.pop()
+            if now - at <= _POOL_IDLE_SEC and _conn_alive(conn):
+                for c in dead:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                return conn
+            dead.append(conn)
+    for c in dead:
+        try:
+            c.close()
+        except Exception:
+            pass
+    return None
+
+
+def _put_conn(aid, conn):
+    with _POOL_LOCK:
+        lst = _POOL.setdefault(aid, [])
+        if len(lst) < _POOL_MAX_IDLE:
+            lst.append((conn, time.time()))
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+class _Resp(object):
+    """像 urlopen 的返回一样被用的响应：status/headers/read/readline/close。
+
+    和原版唯一的语义差别在 close：流读完了（will_close 为假）就还给池子，
+    没读完就丢掉——半读的连接再复用，下一个请求会从上一段的尾巴开始解析。
+    """
+
+    def __init__(self, conn, resp, aid):
+        self._conn = conn
+        self._resp = resp
+        self._aid = aid
+        self._closed = False
+        self.status = resp.status
+        self.headers = resp.headers
+        self.reason = getattr(resp, "reason", "")
+
+    @property
+    def sock(self):
+        return self._conn.sock
+
+    def read(self, n=None):
+        return self._resp.read() if n is None else self._resp.read(n)
+
+    def readline(self):
+        return self._resp.readline()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        # 读完（isclosed）恰恰说明可以复用；will_close 才是「对端要关」
+        reusable = not self._resp.will_close
+        if reusable:
+            try:
+                # 最多再吞 64KB 未读数据；超过说明调用方主动放弃了流，不值得为它阻塞。
+                left = self._resp.read(65536)
+                if self._resp.read(1):
+                    reusable = False
+            except Exception:
+                reusable = False
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+        if reusable and self._aid is not None:
+            try:
+                self._conn.sock.settimeout(None)
+            except Exception:
+                pass
+            _put_conn(self._aid, self._conn)
+        else:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def open_request(account, config, payload, timeout=None, ext=None, meta=None):
+    """打开一次 POST。返回的响应必须 close（异常路径也一样），连接才会归池。"""
+    t = timeout or config.get("http_timeout") or 180
+    hdrs = headers(account, config, ext, meta=meta)
+    data = json.dumps(payload).encode()
+    aid = _acc_id(account)
+    conn = _take_conn(aid)
+    reused = conn is not None
+    t0 = time.time()
+    if conn is None:
+        conn = http.client.HTTPSConnection(BASE[len("https://"):], 443, timeout=t,
+                                           context=_SSL_CTX)
+        conn.connect()
+        connect_ms = (time.time() - t0) * 1000.0
+    else:
+        conn.timeout = t
+        try:
+            conn.sock.settimeout(t)
+        except Exception:
+            pass
+        connect_ms = 0.0
+    try:
+        conn.request("POST", "/v1/chat/completions", body=data, headers=hdrs)
+        resp = conn.getresponse()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    if meta is not None:
+        tinfo = meta.setdefault("_timing", {})
+        tinfo["connect_ms"] = round(connect_ms, 1)
+        tinfo["reused"] = reused
+    return _Resp(conn, resp, aid)
 
 
 def call(account, config, payload, timeout=None, ext=None, meta=None):
-    """非流式：返回 (status, headers, raw_bytes, ms)。HTTPError 也当正常返回。"""
+    """非流式：返回 (status, headers, raw_bytes, ms)。上游 4xx/5xx 也当正常返回。"""
     t0 = time.time()
     try:
         with open_request(account, config, payload, timeout, ext, meta=meta) as r:
@@ -193,20 +360,23 @@ def call(account, config, payload, timeout=None, ext=None, meta=None):
 def _apply_idle_timeout(resp, seconds):
     """给流式响应底层 socket 设读超时：上游卡住不吐数据时按 idle 判死。
 
-    readline 在 socket 超时上抛 socket.timeout。不同 Python 版本的
-    http.client 内部结构不同，取不到就静默退回「无 idle 超时」。
+    readline 在 socket 超时上抛 socket.timeout。取不到 socket 就静默退回「无 idle 超时」。
     """
     if not seconds or float(seconds) <= 0:
         return False
     try:
-        resp.fp.raw._sock.settimeout(float(seconds))
+        resp.sock.settimeout(float(seconds))
         return True
     except Exception:
-        return False
+        try:
+            resp.fp.raw._sock.settimeout(float(seconds))
+            return True
+        except Exception:
+            return False
 
 
 def stream(account, config, payload, timeout=None, ext=None, meta=None):
-    """流式：返回未关闭的 response，调用方逐行读。
+    """流式：返回未关闭的 response，调用方逐行读，读完必须 close。
 
     sse_idle_timeout（默认 180s）：两块数据之间超过这个时间判上游卡死，
     iter_sse 会吐一个 timeout 事件并结束，避免请求线程被永久占住。

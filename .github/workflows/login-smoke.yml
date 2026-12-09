@@ -1,0 +1,172 @@
+# 手工联调：在 x86_64 runner 上起一份服务，生成「登录授权链接」给你，
+# 你登录后把落地页整段 URL 贴回来 → job 兑换 → 立刻发一条真对话 → 结果写进仓库。
+#
+# 不需要隧道、不需要你在浏览器里访问 runner：授权页在腾讯那边，落地页的 URL 由你复制回来。
+#
+# 用法：
+#   1) 我 dispatch 一次，job 把链接写进 login-url.txt
+#   2) 你把落地页 URL 发我，我推进 login-code.txt
+#   3) job 兑换 + 发对话，结果写 result.txt
+name: 临时联调（服务器端登录）
+
+on:
+  workflow_dispatch:
+    inputs:
+      qimei:
+        description: '本机 qimei36（36 位十六进制）'
+        required: true
+        default: '000000000000000000000000000000000000'
+      wait_minutes:
+        description: '等我贴回落地页的最长分钟数'
+        required: false
+        default: '40'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: login-smoke
+  cancel-in-progress: true
+
+jobs:
+  login:
+    name: 起服务 + 出链接 + 等你登录 + 兑换 + 真对话
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 清掉上一次的临时文件
+        run: |
+          rm -f login-url.txt login-code.txt result.txt
+          git config user.name  "marvis-ci"
+          git config user.email "marvis-ci@users.noreply.github.com"
+          printf '（job 已启动，正在生成授权链接…）\n' > login-url.txt
+          git add -A && git commit -m "ci: 开始一轮登录联调" --allow-empty && git push || true
+
+      - name: 构建镜像
+        run: docker build -f deploy/docker/Dockerfile -t marvis-proxy:login .
+
+      - name: 起容器（带指定 qimei36）
+        env:
+          QIMEI: ${{ inputs.qimei }}
+        run: |
+          set -euo pipefail
+          mkdir -p data logs && sudo chown -R 10001:10001 data logs
+          docker run -d --name mp --user 10001:10001 \
+            -p 127.0.0.1:8088:8088 \
+            -e MARVIS_QIMEI36="$QIMEI" \
+            -e MARVIS_USKEY_BACKEND=qemu \
+            -v "$PWD/data:/app/data" -v "$PWD/logs:/app/logs" \
+            marvis-proxy:login
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8088/health -o /tmp/h.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          test -s /tmp/h.json || { echo "::error::服务没起来"; docker logs mp | tail -60; exit 1; }
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/h.json"))
+          u = d["uskey"]
+          print("backend=%s uskey_ok=%s qemu=%s" % (u.get("backend"), u.get("ok"), u.get("channels", {}).get("qemu")))
+          assert u.get("backend") == "qemu" and u.get("ok") is True, "出票通道不对"
+          PY
+
+      - name: 生成授权链接并写进仓库
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST http://127.0.0.1:8088/admin/login/start \
+            -H 'Content-Type: application/json' -d '{"type":"QC"}' -o /tmp/ls.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/ls.json"))
+          url = d.get("url") or d.get("login_url") or ""
+          open("/tmp/url.txt", "w").write(url + "\n")
+          print("state=%s" % d.get("state"))
+          print("url=%s" % url)
+          PY
+          { echo "state: $(python3 -c 'import json;print(json.load(open("/tmp/ls.json")).get("state",""))')"; cat /tmp/url.txt; } > login-url.txt
+          git add login-url.txt && git commit -m "ci: 授权链接" && git push
+
+      - name: 等你把落地页贴回来
+        env:
+          WAIT_MIN: ${{ inputs.wait_minutes }}
+        run: |
+          set -euo pipefail
+          echo "授权链接已写进 login-url.txt，最多等 ${WAIT_MIN} 分钟"
+          for i in $(seq 1 $((WAIT_MIN * 12))); do
+            git fetch -q origin main || true
+            if git show origin/main:login-code.txt > /tmp/code.txt 2>/dev/null; then
+              if [ -s /tmp/code.txt ] && ! grep -q '（等待' /tmp/code.txt; then
+                echo "收到落地页内容（第 ${i} 次轮询）"; wc -c < /tmp/code.txt; exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo "::error::等超时了，没收到落地页 URL"
+          exit 1
+
+      - name: 兑换 + 真对话
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess
+          text = open("/tmp/code.txt", encoding="utf-8").read().strip()
+          body = json.dumps({"text": text}, ensure_ascii=False)
+          p = subprocess.run(["curl", "-sS", "-m", "60", "-X", "POST",
+                              "http://127.0.0.1:8088/admin/login/exchange",
+                              "-H", "Content-Type: application/json", "-d", body],
+                             capture_output=True, text=True)
+          open("/tmp/ex.json", "w").write(p.stdout)
+          print("exchange:", p.stdout[:400])
+          PY
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/ex.json"))
+          assert d.get("ok") is not False and not d.get("error"), "兑换失败：%s" % str(d)[:300]
+          print("account id=%s openid=%s" % (d.get("id"), (d.get("openid") or "")[:10]))
+          PY
+
+      - name: 建临时 key 并打对话
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST http://127.0.0.1:8088/admin/keys -H 'Content-Type: application/json' \
+            -d '{"name":"ci-login-smoke","remark":"临时，job 结束即失效"}' -o /tmp/k.json
+          KEY=$(python3 -c 'import json;print(json.load(open("/tmp/k.json"))["key"])')
+          echo "key=${KEY:0:10}…"
+          {
+            echo "== 非流式"
+            curl -sS -m 90 -X POST http://127.0.0.1:8088/v1/chat/completions \
+              -H "Content-Type: application/json" -H "Authorization: Bearer $KEY" \
+              -d '{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"一句话确认你在"}],"max_tokens":32}'
+            echo
+            echo "== 流式"
+            curl -sS -N -m 90 -X POST http://127.0.0.1:8088/v1/chat/completions \
+              -H "Content-Type: application/json" -H "Authorization: Bearer $KEY" \
+              -d '{"model":"deepseek-v4-1-flash-261017","stream":true,"messages":[{"role":"user","content":"数到三"}],"max_tokens":32}' | head -6
+          } > /tmp/chat.txt 2>&1 || true
+          cat /tmp/chat.txt
+
+      - name: 结果写进仓库
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "# 服务器端登录联调结果"
+            echo
+            echo "qimei36: ${{ inputs.qimei }}"
+            echo
+            echo "## exchange"
+            cat /tmp/ex.json 2>/dev/null || echo "(没有)"
+            echo
+            echo "## chat"
+            cat /tmp/chat.txt 2>/dev/null || echo "(没有)"
+            echo
+            echo "## 服务日志尾部"
+            docker logs mp 2>&1 | tail -30 || true
+          } > result.txt
+          git add result.txt && git commit -m "ci: 联调结果" && git push || true
+
+      - name: 收尾
+        if: always()
+        run: docker rm -f mp || true

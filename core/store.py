@@ -132,7 +132,10 @@ class Store(object):
                       ("cache_tokens", "INTEGER DEFAULT 0"),
                       ("ttft_ms", "INTEGER DEFAULT 0"),
                       ("points", "REAL DEFAULT NULL"),
-                      ("detail", "TEXT DEFAULT ''")],
+                      ("detail", "TEXT DEFAULT ''"),
+                      # 分段计时：取号、建连（含 TLS）。首字节/总耗时已在 ttft_ms/ms。
+                      ("pick_ms", "INTEGER DEFAULT 0"),
+                      ("connect_ms", "INTEGER DEFAULT 0")],
             "tasks": [("retries", "INTEGER DEFAULT 0"), ("error_kind", "TEXT DEFAULT ''")],
             "client_keys": [("prefix", "TEXT DEFAULT ''"), ("last_used_at", "REAL DEFAULT 0"),
                             ("uses", "INTEGER DEFAULT 0"),
@@ -148,7 +151,9 @@ class Store(object):
                             ("remark", "TEXT DEFAULT ''")],
             "sanitize_plan": [("rule_ver", "REAL DEFAULT 0")],
             # 一号一设备指纹：空串表示沿用 config.marvis_qimei36 的全局值
-            "accounts": [("qimei36", "TEXT DEFAULT ''")],
+            "accounts": [("qimei36", "TEXT DEFAULT ''"),
+                         # 连续 401 计数：刷新也救不回来时用来把号标成 expired（见 pool.on_unauthorized）
+                         ("auth_fails", "INTEGER DEFAULT 0")],
         }
         for table, cols in want.items():
             try:

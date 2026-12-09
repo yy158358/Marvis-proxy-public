@@ -78,7 +78,7 @@ export default {
           </tr></thead>
           <tbody>
             ${keys.map((k) => `
-              <tr data-id="${esc(k.id)}">
+              <tr data-id="${esc(k.id)}"${k.remark ? '' : ' class="no-remark"'}>
                 <td class="cell-strong">${esc(k.name || k.note || '（没名字）')}</td>
                 <td class="nowrap">
                   <span class="mono key-mask" title="${k.has_plain ? '全文不显示，按复制取' : '这把 key 没存明文，复制不出来'}">${esc(k.key_masked || k.prefix || k.id)}</span>
@@ -88,7 +88,7 @@ export default {
                 <td>${ledTag(k.enabled ? '启用' : '停用', k.enabled ? 'ok' : 'idle')}</td>
                 <td class="r">${esc(fmtInt(k.uses || 0))}</td>
                 <td class="nowrap cell-mute">${esc(fmtTime(k.created))}</td>
-                <td class="nowrap cell-mute">${esc(k.last_used ? fmtAgo(k.last_used) : '从未')}</td>
+                <td class="nowrap cell-mute">${esc(k.last_used ? fmtAgo(k.last_used) : '从未')}<span class="only-mobile"> · 调用 ${esc(fmtInt(k.uses || 0))} 次</span></td>
                 <td class="r">
                   <div class="row-actions">
                     <button class="btn btn-xs btn-ghost" data-act="toggle">${k.enabled ? '停用' : '启用'}</button>

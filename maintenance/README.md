@@ -62,7 +62,7 @@
 **怎么修**：
 
 ```powershell
-cd <marvis-proxy 目录>
+cd E:\deepseek-work\dsh-marvis-proxy\marvis-proxy
 
 # 第一步：出二维码（会把 URL 打到终端）
 py -3 recon\login_link.py

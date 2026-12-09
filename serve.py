@@ -1,65 +1,24 @@
 # -*- coding: utf-8 -*-
 """马维斯反代入口：单进程 ThreadingHTTPServer，只监听 127.0.0.1。
 
-路由全表（<尖括号> 是路径参数；这张表要和下面的分发代码一起改，别只改一边）：
-
-  观察面
-    GET  /health                       存活 + 通道/账号/风控摘要
-    GET  /metrics                      运行指标（Prometheus 文本格式）
-    GET  /v1/models                    OpenAI 兼容模型表（含 provider 块）
-    GET  /v1/provider                  本服务的 provider 信息（/v1/info、/provider 同义）
-    GET  /                             控制台（/、/index.html、/console*、/favicon.ico）
-    GET  /files/<name>                 产物下载（先 basename，防路径穿越）
-    GET  /v1/images/tasks/<id>         图片任务轮询
-    GET  /v1/responses/<id>            Responses 检索（只认本进程记过的 id）
-
-  对话
-    POST /v1/chat/completions          OpenAI 兼容，支持 stream
-    POST /v1/messages                  Anthropic Messages 兼容
-    POST /v1/messages/count_tokens     只数 token，不打上游
-    POST /v1/images/generations        出图
-    POST /v1/responses                 OpenAI Responses 兼容（文本 / 工具子集）
-
-  接线口（会改写 ~/.claude、~/.codex、dsh、zcode 的配置）
-    GET  /v1/wire/<action>             只读：agents/status/models/usage/recent/keys/health
-    GET  /v1/wire/observe              只读但要 admin_token（账号池/链路摘要更敏感）
-    POST /v1/wire/<action>             同上的只读动作走 POST 也可以
-    POST /v1/wire/apply                写：把模型写进各 agent 配置
-    POST /v1/wire/rollback             写：按备份逐字节还原
-
-  管理
-    GET  /admin/accounts               账号池
-    POST /admin/accounts/<id>/<action> use/refresh/disable/enable/delete/note/qimei/probe
-    POST /admin/accounts/probe-all     池里每个号并发探活
-    POST /admin/login/start            扫码/登录起手
-    POST /admin/login/exchange         换 ticket
-    POST /admin/models/probe           槽位探测：每个上游槽位打一发，读回真实模型名
-    GET  /admin/routing                路由视角：候选号 / 负载 / 落点
-    GET  /admin/usage                  用量统计
-    POST /admin/cleanup                清账（usage_keep_days）
-    GET  /admin/keys                   客户端 key 列表（只给 key_masked）
-    POST /admin/keys                   新建 key
-    POST /admin/keys/<id>/<action>     reveal/disable/enable/delete
-    GET  /admin/risk                   风控状态
-    POST /admin/risk/resume            手动解除暂停（重启也会清掉）
-    GET  /admin/trace                  最近的请求链路
-    GET  /admin/cost                   成本估算
-    GET  /admin/wallet                 上游额度
-    GET  /admin/log?file=&tail=N       读日志尾巴（file 只允许 logs/ 下的 *.log，默认 serve.log/200 行）
-    GET  /admin/live                   在途请求 + 最近 5 秒 token 增长快照（给控制台轮询）
-    GET  /admin/images                 生图产物清单（分页 / 搜索 / 占用）
-    POST /admin/images/<id>/delete     删一张图（文件 + 记录）
-    GET  /admin/backups                备份列表
-    POST /admin/backup                 立刻备份一次
-    POST /admin/refresh-ahead          提前刷新即将到期的号
-    GET  /admin/sanitize               护栏/脱敏规则
-    POST /admin/sanitize/reset         恢复默认规则
-
-鉴权：对话与下载类接口认 API key（X-API-Key 或 Authorization: Bearer）；/admin/*
-和 /v1/wire/observe、/v1/wire/apply、/v1/wire/rollback 认 admin_token（
-X-Admin-Token 或 Bearer）。**admin_token 为空 = 本机免鉴权**——服务只监听
-127.0.0.1，这是默认形态；要放到别处就先把 admin_token 设上。
+路由：
+  GET  /health
+  GET  /v1/models  （也认 /models：有些客户端的模型发现按源站根路径取）
+  POST /v1/chat/completions            （OpenAI 兼容，支持 stream）
+  POST /v1/images/generations          （M3）
+  GET  /v1/images/tasks/<id>           （M3）
+  GET  /files/<name>                   （产物下载）
+  POST /admin/login/start
+  POST /admin/login/exchange
+  GET  /admin/accounts
+  POST /admin/accounts/<id>/<action>      （use/refresh/disable/enable/delete/note/qimei/probe）
+  POST /admin/accounts/probe-all          （一键探测：池里每个号并发探活）
+  POST /admin/models/probe                （槽位探测：每个上游槽位打一发，读回真实模型名）
+  GET  /admin/routing                    （路由视角：候选号 / 负载 / 落点）
+  GET  /admin/usage
+  POST /admin/cleanup
 """
+import hashlib
 import json
 import os
 import re
@@ -68,6 +27,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 import traceback
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -256,6 +216,38 @@ def _endpoints(base):
     return out
 
 
+def _models_etag(ctx):
+    """模型清单的指纹：只哈希输入文件，不哈希响应体（哈希体等于每次先序列化，白省）。
+
+    输入只有 models.json、slot_probe.json 和代码版本，三者变了响应体才会变。
+    mtime 用 ns，避免「同一秒内改两次」拿到旧指纹。
+    """
+    h = hashlib.sha1()
+    h.update(("v=" + PROVIDER_VERSION).encode())
+    probe_path = os.path.join(ctx.get("data_dir") or os.path.join(ROOT, "data"),
+                              admin_api.SLOT_PROBE_FILE)
+    for p in (os.path.join(ROOT, "models.json"), probe_path):
+        try:
+            st = os.stat(p)
+            h.update(("%s|%d|%d" % (p, st.st_mtime_ns, st.st_size)).encode())
+        except OSError:
+            h.update(("%s|missing" % p).encode())
+    return '"m-%s"' % h.hexdigest()[:16]
+
+
+def _etag_match(header, etag):
+    """If-None-Match 比较：逗号分隔、可带 W/ 前缀、可用 *。"""
+    if not header or not etag:
+        return False
+    for part in str(header).split(","):
+        cand = part.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:]
+        if cand == etag or cand == "*":
+            return True
+    return False
+
+
 def provider_block(ctx, full=False):
     """服务的自我描述。full=True 时多带模型明细、账号池概况、进程信息。"""
     cfg = (ctx or {}).get("config") or {}
@@ -319,26 +311,42 @@ def load_config():
     return cfg
 
 
-_MCACHE = {"mtime": -1.0, "obj": None}
+_MCACHE = {"path": "", "mtime": -1.0, "obj": None}
 
 
-def load_models():
-    """按 mtime 缓存：models.json 改了下次请求自动生效，不用重启。"""
+def _ensure_models(config=None):
+    """首次运行：models.json 不存在时从 models.example.json 复制一份。
+    发布包里只放模板，用户的修改永远不会被升级覆盖。"""
+    default = os.path.join(ROOT, "models.json")
+    if not os.path.isfile(default):
+        tpl = os.path.join(ROOT, "models.example.json")
+        if os.path.isfile(tpl):
+            import shutil
+            shutil.copy(tpl, default)
+            print("models.json 不存在，已从 models.example.json 生成")
+        else:
+            print("models.example.json 也不存在，模型表将为空 —— 请创建 models.json 或恢复模板")
+    return default
+
+
+def load_models(config=None):
+    """按 mtime 缓存：models.json 改了下次请求自动生效，不用重启。
+    永远只读 ROOT/models.json；发行包里只有模板，用户的修改不会丢。"""
     path = os.path.join(ROOT, "models.json")
     try:
         mt = os.stat(path).st_mtime
     except OSError:
         mt = -1.0
-    if _MCACHE["obj"] is not None and mt == _MCACHE["mtime"]:
+    if _MCACHE["obj"] is not None and path == _MCACHE["path"] and mt == _MCACHE["mtime"]:
         return _MCACHE["obj"]
     with open(path, encoding="utf-8-sig") as f:
         obj = json.load(f)
-    _MCACHE["mtime"], _MCACHE["obj"] = mt, obj
+    _MCACHE["path"], _MCACHE["mtime"], _MCACHE["obj"] = path, mt, obj
     return obj
 
 
 def refresh_models(ctx):
-    m = load_models()
+    m = load_models(ctx.get("config"))
     if m is not ctx.get("models"):
         ctx["models"] = m
         try:
@@ -356,7 +364,7 @@ def build_ctx():
         os.makedirs(files_dir)
     store = Store(os.path.join(data_dir, "marvis.db"))
     pool = Pool(store, config)
-    models = load_models()
+    models = load_models(config)
     from core.tasks import TaskManager
     tasks = TaskManager(store, pool, config, data_dir, models)
     return {"config": config, "store": store, "pool": pool, "models": models,
@@ -410,9 +418,15 @@ def start_cleaner(ctx):
     清理本身复用 api.admin.cleanup()，与手动 POST /admin/cleanup 完全是同一段代码。
     """
     interval = float(ctx["config"].get("cleanup_interval_seconds") or 3600)
-    tick = min(float(ctx["config"].get("maintenance_tick_seconds") or 300), interval)
     sweep = float(ctx["config"].get("refresh_sweep_seconds") or 3600)
-    last = {"cleanup": 0.0, "refresh": 0.0}
+    # 模型自动探测：启动后等 startup delay 再看一次，之后每 probe_check 秒检查一遍
+    probe_check = float(ctx["config"].get("slot_probe_check_seconds") or 300)
+    probe_startup = max(0.0, float(ctx["config"].get("slot_probe_startup_delay_seconds") or 120))
+    # 睡多久由最急的那个周期决定，否则 probe_check 比 tick 短也白设
+    # 也不要睡太久：探测的 startup delay 可能只有几十秒，睡 300 秒就白等了
+    tick = min(float(ctx["config"].get("maintenance_tick_seconds") or 300), interval, probe_check, 60)
+    last = {"cleanup": 0.0, "refresh": 0.0,
+            "probe": time.time() - probe_check + probe_startup}
 
     def _loop():
         while True:
@@ -425,6 +439,19 @@ def start_cleaner(ctx):
                                      % (r.get("removed_files"), r.get("removed_tasks"), r.get("keep_days")))
                 except Exception as e:  # 清理失败绝不能让线程死掉
                     sys.stderr.write("[cleanup] failed: %r\n" % (e,))
+            if t - last["probe"] >= probe_check:
+                last["probe"] = t
+                try:
+                    r = admin_api.auto_probe_slots(ctx)
+                    if r.get("ran"):
+                        if r.get("ok"):
+                            sys.stderr.write("[slot-probe] auto %s/%s ok in %.1fs\n"
+                                             % (r.get("passed"), r.get("total"),
+                                                (r.get("ms") or 0) / 1000.0))
+                        else:
+                            sys.stderr.write("[slot-probe] auto failed: %s\n" % (r.get("why"),))
+                except Exception as e:  # 探测崩了不能带走清理线程
+                    sys.stderr.write("[slot-probe] auto crashed: %r\n" % (e,))
             if t - last["refresh"] >= sweep:
                 try:
                     refresh_ahead(ctx)
@@ -436,6 +463,52 @@ def start_cleaner(ctx):
     t = threading.Thread(target=_loop, name="cleaner", daemon=True)
     t.start()
     return t
+
+
+# ---------- 错误体形状 ----------
+# 两种客户端对失败响应的要求不同：
+#   OpenAI 系：{"error": {"message","type","code","param"}}
+#   Anthropic 系：{"type": "error", "error": {"type","message"}}
+# 主路径本来就走 ApiError（形状正确），但兜底分支以前直接吐 {"error": "字符串"}，
+# SDK 拿不到 message，用户只能看到「未知错误」。
+# 这里按状态码给一个合理的 type，再按协议出形状。
+_ANTHROPIC_ERROR_TYPES = {
+    "invalid_request_error": "invalid_request_error",
+    "authentication_error": "authentication_error",
+    "permission_error": "permission_error",
+    "not_found_error": "not_found_error",
+    "rate_limit_error": "rate_limit_error",
+    "service_unavailable": "api_error",
+    "server_error": "api_error",
+}
+
+
+def _error_type_for(status):
+    if status == 400 or status == 413 or status == 422:
+        return "invalid_request_error"
+    if status == 401:
+        return "authentication_error"
+    if status == 403:
+        return "permission_error"
+    if status == 404:
+        return "not_found_error"
+    if status == 429:
+        return "rate_limit_error"
+    if status >= 500:
+        return "server_error"
+    return "invalid_request_error"
+
+
+def api_error_body(status, message, code=None, type_=None, param=None, anthropic=False):
+    type_ = type_ or _error_type_for(status)
+    if anthropic:
+        return {"type": "error",
+                "error": {"type": _ANTHROPIC_ERROR_TYPES.get(type_, "api_error"),
+                          "message": message}}
+    # 顶层再放一份 message：老脚本 resp.message 能直接读到，不依赖嵌套结构
+    return {"error": {"message": message, "type": type_,
+                      "code": code or type_, "param": param},
+            "message": message}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -451,7 +524,18 @@ class Handler(BaseHTTPRequestHandler):
         line = self._SECRET_RX.sub(lambda m: "%s=%s…" % (m.group(1), m.group(2)[:8]), line)
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), line))
 
-    def _json(self, status, obj, extra_headers=None):
+    def log_request(self, code="-", size="-"):
+        """一行访问日志带上耗时与 request id：慢请求不用再去 usage 表反查。"""
+        try:
+            ms = (time.time() - getattr(self, "_t0", time.time())) * 1000.0
+            line = "%s %s -> %s %dms req=%s" % (
+                self.command, self.path, code, int(ms), getattr(self, "req_id", "-"))
+            line = self._SECRET_RX.sub(lambda m: "%s=%s…" % (m.group(1), m.group(2)[:8]), line)
+            sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), line))
+        except Exception:
+            BaseHTTPRequestHandler.log_request(self, code, size)
+
+    def _json(self, status, obj, extra_headers=None, cache="no-store"):
         # 回响应之前先把没被读走的请求体吃掉。
         # 有些分支（备份、清理、key 动作）根本不关心 body，
         # 不吃的话 body 会留在 socket 缓冲里，keep-alive 连接的下一个请求
@@ -462,8 +546,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Marvis-Provider", provider_name(self.ctx))
+        if getattr(self, "req_id", ""):
+            self.send_header("X-Request-Id", self.req_id)
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -471,6 +557,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
         except Exception:
             pass
+
+    def _json_not_modified(self, etag):
+        """304 只回头：不发 body，但 ETag/Cache-Control 必须带上，否则下次还得全量。"""
+        self._drain_body()
+        self.send_response(304)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Marvis-Provider", provider_name(self.ctx))
+        if getattr(self, "req_id", ""):
+            self.send_header("X-Request-Id", self.req_id)
+        self.end_headers()
 
     def _drain_body(self):
         """把还没读过的请求体读掉但不解。
@@ -532,10 +629,47 @@ class Handler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         return auth.strip()
 
+    def _is_anthropic_client(self):
+        """这条请求是不是 Anthropic 协议（/v1/messages*）。错误体形状要跟着客户端走。"""
+        path = (getattr(self, "path", "") or "").split("?", 1)[0]
+        return path.startswith("/v1/messages")
+
+    def _err(self, status, message, code=None, type_=None, param=None, extra_headers=None):
+        """统一的错误响应：OpenAI 客户端拿 {error:{...}}，Anthropic 客户端拿
+        {type:"error", error:{type,message}}。以前兜底分支只吐字符串，
+        SDK 解析不到 message，用户那边只能看到「未知错误」。"""
+        type_ = type_ or _error_type_for(status)
+        obj = api_error_body(status, message, code, type_, param,
+                             anthropic=self._is_anthropic_client())
+        return self._json(status, obj, extra_headers)
+
+    def _not_found(self, path):
+        if path.startswith("/v1"):
+            # 未实现的端点（embeddings/audio/...）走这里：明确告诉客户端支持什么，
+            # 而不是丢一个 /v1 下的通用 404 字符串
+            return self._err(404, "接口不存在：%s（支持的端点见 /v1/info）" % path, "not_found")
+        return self._json(404, {"error": "not found: " + path})
+
+    def _error_from_exc(self, e):
+        if isinstance(e, openai_api.ApiError):
+            if self._is_anthropic_client():
+                return self._err(e.status, e.message, e.code, e.type, e.param,
+                                 getattr(e, "headers", None))
+            return self._json(e.status, e.payload(), getattr(e, "headers", None))
+        if isinstance(e, admin_api.AdminError):
+            # 管理接口的错误体是给控制台看的，保持字符串形状（前端按字面展示）
+            return self._json(e.status, {"error": e.message})
+        traceback.print_exc()
+        rid = getattr(self, "req_id", "") or "-"
+        msg = "服务内部错误（request_id=%s），详情见服务端日志" % rid
+        if (getattr(self, "path", "") or "").startswith("/admin"):
+            return self._json(500, {"error": msg})
+        return self._err(500, msg, "internal_error")
+
     def _deny_key(self):
-        return self._json(401, {"error": {
-            "message": "缺少或无效的 API Key：请求头加 X-API-Key: <key>（或 Authorization: Bearer <key>）",
-            "type": "invalid_request_error", "code": "invalid_api_key"}})
+        return self._err(401,
+                         "缺少或无效的 API Key：请求头加 X-API-Key: <key>（或 Authorization: Bearer <key>）",
+                         "invalid_api_key")
 
     def _key_from_query(self, query):
         """给 <img src>、status_url 这类带不了请求头的场景用：?key=<key>。
@@ -570,6 +704,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- 路由 ----------
     def do_GET(self):
         self._body_read = False
+        self._t0 = time.time()
+        self.req_id = uuid.uuid4().hex[:12]
         refresh_models(self.ctx)
         u = urlparse(self.path)
         path = unquote(u.path)
@@ -614,11 +750,26 @@ class Handler(BaseHTTPRequestHandler):
                 if kind not in (None, "chat", "image"):
                     kind = None
                 return self._json(200, admin_api.trace(self.ctx, limit=lim, minutes=mins, kind=kind))
-            if path == "/v1/models":
-                payload = openai_api.models_payload(
-                    self.ctx["models"], admin_api.load_slot_probe(self.ctx))
+            # DSH 的 deepseek 路由按 OpenAI 约定取 baseURL 源站的 /models（不带 /v1），
+            # 只给 /v1/models 会让它 404，模型发现就只能退回内置清单。
+            if path in ("/v1/models", "/models"):
+                probe = admin_api.load_slot_probe(self.ctx)
+                payload = openai_api.models_payload(self.ctx["models"], probe)
                 payload["provider"] = provider_block(self.ctx)
-                return self._json(200, payload)
+                etag = _models_etag(self.ctx)
+                if _etag_match(self.headers.get("If-None-Match"), etag):
+                    return self._json_not_modified(etag)
+                return self._json(200, payload, extra_headers={"ETag": etag},
+                                  cache="no-cache")
+            # 单个模型详情：OpenAI 规范里的 GET /v1/models/{model}。
+            # 只认对外模型 id / alt_ids，不放行槽位名（槽位是内部路由概念）。
+            if path.startswith("/v1/models/") or path.startswith("/models/"):
+                prefix = "/v1/models/" if path.startswith("/v1/models/") else "/models/"
+                name = unquote(path[len(prefix):]).strip().strip("/")
+                item, resolved = openai_api.model_detail(
+                    self.ctx["models"], admin_api.load_slot_probe(self.ctx), name)
+                hdrs = {"X-Marvis-Resolved-From": resolved} if resolved else None
+                return self._json(200, item, extra_headers=hdrs)
             if path in ("/", "/index.html"):
                 # 根路径给人：控制台首页（浏览器打开就是面板）
                 return self._console_file("index.html")
@@ -708,6 +859,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, live.snapshot())
+            if path == "/admin/images/active":
+                # 在途任务：控制台提交后靠它做「生成中」的占位卡
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.images_active(self.ctx))
             if path == "/admin/images":
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
@@ -770,21 +926,27 @@ class Handler(BaseHTTPRequestHandler):
                         today=bool(qs.get("today"))))
                 limit = int((qs.get("limit") or ["50"])[0])
                 return self._json(200, admin_api.usage(self.ctx, limit))
-            return self._json(404, {"error": "not found: " + path})
-        except openai_api.ApiError as e:
-            return self._json(e.status, e.payload())
-        except admin_api.AdminError as e:
-            return self._json(e.status, {"error": e.message})
+            return self._not_found(path)
+        except (openai_api.ApiError, admin_api.AdminError) as e:
+            return self._error_from_exc(e)
         except Exception as e:
-            traceback.print_exc()
-            return self._json(500, {"error": "internal: %s" % e})
+            return self._error_from_exc(e)
 
     def do_POST(self):
         self._body_read = False
+        self._t0 = time.time()
+        self.req_id = uuid.uuid4().hex[:12]
         refresh_models(self.ctx)
         u = urlparse(self.path)
         path = unquote(u.path)
         try:
+            # 明确不支持的能力：返回结构化 501，客户端能看懂「这个代理没有 embeddings」，
+            # 而不是掉进通用 404 拿一句 "not found"。
+            if path in ("/v1/embeddings", "/v1/moderations", "/v1/completions") \
+                    or path.startswith("/v1/audio/"):
+                return self._err(501,
+                                 "本服务不提供 %s；支持的端点见 /v1/info（chat / messages / responses / images）" % path,
+                                 "not_implemented")
             if path in ("/v1/wire/apply", "/v1/wire/rollback"):
                 # 会重写 ~/.claude、~/.codex、~/.dsh、~/.zcode 下的配置。
                 #
@@ -884,12 +1046,25 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, admin_api.probe_all(self.ctx, self._body()))
+            if path == "/admin/images/generate":
+                # 控制台里生图：admin 门锁之内直接提交，不需要客户端 key
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.images_generate(self.ctx, self._body()))
+            if path == "/admin/images/delete":
+                # 批量删除：body {"ids": [...]}。先于下面的 /admin/images/<id>/delete 匹配
+                if not self._admin_ok():
+                    return self._json(401, {"error": "admin_token 不对"})
+                return self._json(200, admin_api.images_delete_many(self.ctx, self._body()))
             if path.startswith("/admin/images/"):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 rest = path[len("/admin/images/"):]
-                if rest.endswith("/delete"):
-                    return self._json(200, admin_api.image_delete(self.ctx, rest[:-len("/delete")]))
+                for suffix, fn in (("/delete", admin_api.image_delete),
+                                   ("/cancel", admin_api.image_cancel),
+                                   ("/retry", admin_api.image_retry)):
+                    if rest.endswith(suffix):
+                        return self._json(200, fn(self.ctx, rest[:-len(suffix)]))
                 return self._json(404, {"error": "not found: " + path})
             if path.startswith("/admin/accounts/"):
                 if not self._admin_ok():
@@ -914,14 +1089,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._admin_ok():
                     return self._json(401, {"error": "admin_token 不对"})
                 return self._json(200, admin_api.cleanup(self.ctx))
-            return self._json(404, {"error": "not found: " + path})
-        except openai_api.ApiError as e:
-            return self._json(e.status, e.payload())
-        except admin_api.AdminError as e:
-            return self._json(e.status, {"error": e.message})
+            return self._not_found(path)
+        except (openai_api.ApiError, admin_api.AdminError) as e:
+            return self._error_from_exc(e)
         except Exception as e:
-            traceback.print_exc()
-            return self._json(500, {"error": "internal: %s" % e})
+            return self._error_from_exc(e)
 
     # ---------- 聊天 ----------
     def _chat(self):
@@ -953,6 +1125,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-transform")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("X-Marvis-Provider", provider_name(self.ctx))
+        if getattr(self, "req_id", ""):
+            self.send_header("X-Request-Id", self.req_id)
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -1027,6 +1201,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-transform")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("X-Marvis-Provider", provider_name(self.ctx))
+        if getattr(self, "req_id", ""):
+            self.send_header("X-Request-Id", self.req_id)
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -1204,6 +1380,8 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     """listen backlog 默认只有 5，30 个客户端同时连会直接被内核 reset（实测 32 并发丢 10 个）。
     这里抬到 512，让并发上限由 account_max_concurrency 决定，而不是内核队列。"""
+    # SSE 每块都是几十字节的小包；Nagle 会攒着等 ACK，能感到一块一块地卡。
+    disable_nagle_algorithm = True
     request_queue_size = 512
     daemon_threads = True
     # Windows 的 SO_REUSEADDR 语义是「允许别人抢占同一端口」，开着会让第二个实例静默绑上同一端口、
@@ -1224,8 +1402,10 @@ def _port_in_use(host, port):
 
 def main():
     log_path = setup_logging()
+    _ensure_models()
     ctx = build_ctx()
     cfg = ctx["config"]
+    print("models -> %s" % os.path.join(ROOT, "models.json"))
     # 首次启动自动补齐设备指纹（qimei36）与 QIMEI 应用标识（appKey）：
     # 都从本机 Marvis 客户端提取，成功后写入 data/ 缓存并回写到 cfg。
     # 探测失败不中断启动，只是对应字段留空并在 stderr 给出指引。

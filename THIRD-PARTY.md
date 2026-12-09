@@ -13,6 +13,7 @@
 
 - QEMU 与 glibc 的二进制保持各自原许可，不因放在本仓库而改变；需要源码请到上游取（<https://www.qemu.org/download/>、<https://www.gnu.org/software/libc/>），更细的来源与校验见 `tools/qemu/NOTICE.md`。
 - `libqimei_patched.so` 的著作权归腾讯，仓库的 MIT 许可不覆盖它；再分发时不要把它描述成「本项目原创 / 自有产物」。
+- 该 `.so` 内嵌了腾讯播放器 SDK（`com.tencent.qqlive.tvkplayer.vinfo.ckey.CKeyFacade`）自带的一段 RSA 私钥字符串，属于上游产物、非本仓库凭证；本项目未使用、未替换它，仅原样随包。
 - 如果你所在的平台或地区不接受这类再分发，删掉 `tools/bionic_shim/libqimei_patched.so` 即可，其余文件照常；出票功能需自备库，或改用 `phone` / `ctypes` 通道。
 - 不想用随包的 qemu：aarch64 机器直接删 `tools/qemu/`；x86_64 可改用系统包 `qemu-user-static` + `libc6:arm64`，再设 `MARVIS_QEMU_BIN` / `MARVIS_QEMU_ROOTFS`。
 - 本项目仅用于**协议学习、研究与个人自用**。请优先使用官方客户端，**不要使用主账号，不要共享账号，也不要用于商业转售**。

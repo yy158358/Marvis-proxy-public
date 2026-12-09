@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """热备份：sqlite 用官方 backup API 拷贝（WAL 下直接 cp 会缺数据），再连同配置打包。"""
+import hashlib
 import os
 import sqlite3
 import threading
@@ -34,12 +35,32 @@ def make_backup(ctx, keep=None):
             dst.close()
             src.close()
 
+        # 备份的备份也是备份：先确认快照本身能打开、页结构没坏，再打包。
+        # 只 cp 一个坏文件比没有备份更危险——恢复的时候才发现就晚了。
+        chk = sqlite3.connect(tmp_db)
+        try:
+            row = chk.execute("PRAGMA quick_check").fetchone()
+            verdict = (row[0] if row else "unknown")
+            if verdict != "ok":
+                raise RuntimeError("备份快照完整性检查失败：%s" % verdict)
+        finally:
+            chk.close()
+
         with tarfile.open(path, "w:gz") as tar:
             tar.add(tmp_db, arcname="marvis.db")
             for f in ("config.json", "models.json"):
                 p = os.path.join(ctx["root"], f)
                 if os.path.exists(p):
                     tar.add(p, arcname=f)
+
+        # 再验归档：能完整解出成员表才算写完（磁盘满时 tar 可能留下截断文件）。
+        with tarfile.open(path, "r:gz") as chk_tar:
+            names = chk_tar.getnames()
+            if "marvis.db" not in names:
+                raise RuntimeError("备份归档里没有 marvis.db：%s" % names)
+            for m in chk_tar.getmembers():
+                if m.size <= 0:
+                    raise RuntimeError("备份归档成员为空：%s" % m.name)
     except Exception:
         # 打了一半的归档留着比没有更糟：下次按名字排序会把它当成一份完整备份。
         for junk in (tmp_db, path):
@@ -59,7 +80,14 @@ def make_backup(ctx, keep=None):
     while len(olds) > keep:
         os.unlink(os.path.join(out_dir, olds.pop(0)))
         removed += 1
-    return {"ok": True, "file": path, "size": os.path.getsize(path), "removed": removed, "keep": keep}
+    size = os.path.getsize(path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return {"ok": True, "file": path, "name": name, "size": size, "sha256": h.hexdigest(),
+            "verified": True, "removed": removed, "keep": keep,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())}
 
 
 def sweep_stale_snapshots(out_dir=None, ctx=None, older_than=3600.0):
@@ -106,7 +134,27 @@ def start_backup_thread(ctx):
         day = time.strftime("%Y%m%d", time.localtime())
         return any(f.startswith("marvis-" + day) for f in os.listdir(out_dir))
 
+    def _newest():
+        try:
+            files = sorted(f for f in os.listdir(out_dir)
+                           if f.startswith("marvis-") and f.endswith(".tar.gz"))
+        except OSError:
+            return None
+        if not files:
+            return None
+        f = files[-1]
+        p = os.path.join(out_dir, f)
+        try:
+            st = os.stat(p)
+        except OSError:
+            return None
+        return {"ok": True, "file": p, "name": f, "size": st.st_size, "verified": None,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime))}
+
     def loop():
+        newest = _newest()
+        if newest:
+            ctx["last_backup"] = newest
         # 上来先扫一次上一次进程异常退出留下的快照，别等到第一次备份
         try:
             n = sweep_stale_snapshots(out_dir)

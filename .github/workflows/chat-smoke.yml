@@ -13,7 +13,7 @@ on:
       qimei:
         description: '本机 qimei36（36 位十六进制）'
         required: false
-        default: '<本机指纹已移除>'
+        default: '000000000000000000000000000000000000'
       wait_minutes:
         description: '等登录的最长分钟数'
         required: false

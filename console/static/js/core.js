@@ -247,8 +247,37 @@ export function toast(msg, kind) {
   }, kind === 'bad' ? 6200 : 3200);
 }
 
+// 服务端返回的 code → 人话 + 下一步该干嘛。只说「失败」等于没说，用户还得自己猜。
+const ERROR_HINTS = {
+  admin_required: '控制台需要管理口令，请在页面里填入 Admin Token',
+  account_busy: '在岗账号并发已满，等几秒再试；客户端会自动退避',
+  current_account_unavailable: '在岗账号已失效，去「账号池」切到可用账号，或重新加号',
+  no_account: '账号池里没有一个可用账号，先去「账号池」加号',
+  no_models: '还没读到 models.json（或文件坏了），检查项目根目录',
+  model_not_found: '模型名不在 models.json 里，核对客户端填的 model',
+  image_queue_full: '生图队列排满了，等当前任务跑完再提交',
+  invalid_size: '图片尺寸不合法，参考 models.json 里的 size 列表',
+  risk_paused: '上游风控熔断中，暂时不发请求；等冷却结束或换号再试',
+  upstream_unreachable: '连不上上游（马维斯），检查手机网络和代理',
+  bad_upstream: '上游返回了看不懂的内容，稍后重试并看日志',
+  previous_response_not_found: '会话已过期（服务重启会清空），请把完整 input 重发一次',
+  response_not_found: '这个 response id 不存在（只保留最近若干轮）',
+  invalid_api_key: 'API Key 不对或被停用了，去「密钥」页复制一把新的',
+  wire_error: '接线失败，检查目标客户端目录是否存在、是否可写',
+};
+
+export function humanError(e) {
+  const p = (e && e.payload) || {};
+  const code = p.code || p.error_code || '';
+  const base = e && e.message ? e.message : String(e);
+  const hint = ERROR_HINTS[code];
+  if (hint) return base + ' — ' + hint;
+  if (code && typeof p.error === 'string' && p.error !== base) return base + '（' + code + '）';
+  return base;
+}
+
 export function toastError(e) {
-  toast(e && e.message ? e.message : String(e), 'bad');
+  toast(humanError(e), 'bad');
 }
 
 /* ---------------- 弹窗 ---------------- */

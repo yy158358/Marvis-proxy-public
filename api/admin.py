@@ -2,6 +2,7 @@
 """管理面：加号（出链接 / 收回填）、账号池、用量、清理。只监听 127.0.0.1。"""
 import json
 import os
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -350,6 +351,67 @@ def _save_slot_probe(ctx, obj):
     os.replace(tmp, path)
 
 
+# 自动探测：后台线程每隔一会儿看一次「上次探测过去多久了」，到点就重跑。
+# 手动按钮和自动任务共用同一把锁——探测要真打发请求，不能叠着跑。
+_SLOT_PROBE_GUARD = threading.Lock()
+_SLOT_PROBE_STATE = {"running": False, "last_auto_at": "", "last_error": ""}
+
+
+def slot_probe_due(ctx):
+    """自动探测该不该跑：看 slot_probe.json 里的 at 距现在多久。
+
+    返回 (bool, 原因)；原因只用于日志，不参与判断。
+    """
+    config = ctx.get("config") or {}
+    if not config.get("slot_probe_auto", True):
+        return False, "slot_probe_auto=false"
+    last = (load_slot_probe(ctx).get("at") or "")
+    if not last:
+        return True, "还没探测过"
+    try:
+        at = time.mktime(time.strptime(last, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return True, "上次探测时间读不懂：%s" % last
+    hours = float(config.get("slot_probe_interval_hours") or 6)
+    age = time.time() - at
+    if age >= hours * 3600:
+        return True, "上次 %.1f 小时前" % (age / 3600.0)
+    return False, "上次 %.1f 小时前，未到 %.0f 小时" % (age / 3600.0, hours)
+
+
+def slot_probe_status(ctx):
+    """给 /health 和日志用的一小段状态：是否在跑、上次自动/手动、下次大概什么时候。"""
+    st = dict(_SLOT_PROBE_STATE)
+    probe = load_slot_probe(ctx)
+    enabled = bool((ctx.get("config") or {}).get("slot_probe_auto", True))
+    st.update({"at": probe.get("at") or "", "auto": bool(probe.get("auto")),
+               "ok": probe.get("ok"), "passed": probe.get("passed"),
+               "total": probe.get("total"),
+               "enabled": enabled,
+               "interval_hours": float((ctx.get("config") or {}).get("slot_probe_interval_hours") or 6)})
+    return st
+
+
+def auto_probe_slots(ctx):
+    """到点就在后台跑一遍槽位探测；返回 {ran, ok, why, ...}。
+
+    不抛异常给调用方：后台线程里崩了不该带走清理/续期。
+    """
+    due, why = slot_probe_due(ctx)
+    if not due:
+        return {"ran": False, "why": why}
+    res = probe_slots(ctx, auto=True)
+    if not res.get("ok"):
+        msg = res.get("error") or "探测失败"
+        _SLOT_PROBE_STATE["last_error"] = msg
+        return {"ran": True, "ok": False, "why": msg}
+    _SLOT_PROBE_STATE["last_auto_at"] = res.get("at") or iso()
+    _SLOT_PROBE_STATE["last_error"] = ""
+    return {"ran": True, "ok": True, "passed": res.get("passed"),
+            "total": res.get("total"), "ms": res.get("ms"),
+            "at": res.get("at"), "why": why}
+
+
 def slot_order(models):
     """槽位顺序：模型清单里的先后 → claude 兼容名用到的 → 预算表里剩下的。"""
     order = []
@@ -395,20 +457,54 @@ def _probe_account(pool):
     return rows[0]
 
 
-def probe_slots(ctx, body=None):
+def _probe_extras(body):
+    """从请求体里取「临时槽位」：`extras: ["名字", ...]`（最多 20 个）。
+
+    只探测、不写进 models.json，也不混进 slot_probe.json —— 用来在登记之前先问
+    一句「上游到底认不认这个名字、落到哪个模型」。空/格式不对就返回空列表。
+    """
+    raw = (body or {}).get("extras")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for x in raw:
+        name = str(x or "").strip()
+        if not name or len(name) > 64 or name in out:
+            continue
+        out.append(name)
+        if len(out) >= 20:
+            break
+    return out
+
+
+def probe_slots(ctx, body=None, auto=False):
     """重新探测：逐个上游槽位打一发 max_tokens=1，读回 Marvis-Actual-Model。
 
     上游的槽位名是我们自己起的（main-auto 之类），真正落到哪个模型只有它回的头
     才知道——`/v1/models` 里那张表是按 models.json 写的，属于「我们以为的路由」，
     这个接口探的是「实际的路由」。结果落 data/slot_probe.json，页面下次打开直接显示。
+
+    可选的 `extras` 传临时槽位名：连同已登记槽位一起探测，结果只回不回存。
     """
+    if not _SLOT_PROBE_GUARD.acquire(False):
+        return {"ok": False, "auto": bool(auto), "error": "上一轮探测还在跑"}
+    _SLOT_PROBE_STATE["running"] = True
+    try:
+        return _probe_slots_locked(ctx, auto, extras=_probe_extras(body))
+    finally:
+        _SLOT_PROBE_STATE["running"] = False
+        _SLOT_PROBE_GUARD.release()
+
+
+def _probe_slots_locked(ctx, auto, extras=None):
     pool, config, models = ctx["pool"], ctx["config"], ctx["models"]
     slots = slot_order(models)
+    extra_slots = [x for x in (extras or []) if x not in slots][:20]
     routes = slot_routes(models)
     row = _probe_account(pool)
     if row is None:
-        return {"ok": True, "at": "", "total": 0, "passed": 0, "ms": 0, "slots": [],
-                "error": "池里没有账号，探不了"}
+        return {"ok": True, "auto": bool(auto), "at": "", "total": 0, "passed": 0,
+                "ms": 0, "slots": [], "error": "池里没有账号，探不了"}
     acc = {"openid": row["openid"], "access_token": row["access_token"],
            "guid": row["guid"], "login_type": row["login_type"]}
     timeout = float(config.get("slot_probe_timeout") or 45)
@@ -429,14 +525,19 @@ def probe_slots(ctx, body=None):
 
     t0 = time.time()
     out = []
-    with ThreadPoolExecutor(max_workers=min(3, max(1, len(slots)))) as ex:
-        for r in ex.map(one, slots):
+    all_slots = list(slots) + extra_slots
+    with ThreadPoolExecutor(max_workers=min(3, max(1, len(all_slots)))) as ex:
+        for r in ex.map(one, all_slots):
             out.append(r)
-    out.sort(key=lambda x: slots.index(x["slot"]))
-    res = {"ok": True, "at": iso(),
+    keep = [x for x in out if x["slot"] in slots]
+    extra = [x for x in out if x["slot"] not in slots]
+    keep.sort(key=lambda x: slots.index(x["slot"]))
+    res = {"ok": True, "auto": bool(auto), "at": iso(),
            "account": {"id": row["id"], "openid": (row["openid"] or "")[:6] + "…"},
-           "total": len(out), "passed": len([x for x in out if x["ok"]]),
-           "ms": int((time.time() - t0) * 1000), "slots": out}
+           "total": len(keep), "passed": len([x for x in keep if x["ok"]]),
+           "ms": int((time.time() - t0) * 1000), "slots": keep}
+    if extra:
+        res["extras"] = extra
     try:
         _save_slot_probe(ctx, res)
     except OSError as e:
@@ -854,8 +955,28 @@ def trace(ctx, limit=20, minutes=60, kind=None):
 
 def health(ctx):
     pool = ctx["pool"]
-    tasks = ctx["store"].q1("SELECT COUNT(*) n FROM tasks WHERE state IN ('queued','submitted','working')")
+    store = ctx["store"]
+    tasks = store.q1("SELECT COUNT(*) n FROM tasks WHERE state IN ('queued','submitted','working')")
     rows = pool.masked()
+    since = now() - 300
+    try:
+        r = store.q1("SELECT COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) bad "
+                     "FROM usage WHERE at>=?", (since,))
+        reqs = int(r["n"] or 0) if r else 0
+        bad = int(r["bad"] or 0) if r else 0
+        ttfts = [int(x["ttft_ms"]) for x in store.q(
+            "SELECT ttft_ms FROM usage WHERE at>=? AND ttft_ms>0 ORDER BY ttft_ms", (since,))]
+        p95 = ttfts[int(len(ttfts) * 0.95)] if ttfts else 0
+        recent = {"window_s": 300, "requests": reqs, "errors": bad,
+                  "error_rate": round(bad / reqs, 4) if reqs else 0.0,
+                  "ttft_p95_ms": p95}
+    except Exception as e:
+        recent = {"error": str(e)}
+    try:
+        qlimit = int(ctx["config"].get("image_queue_max") or 32)
+        queued = int(store.q1("SELECT COUNT(*) n FROM tasks WHERE state='queued'")["n"] or 0)
+    except Exception:
+        qlimit, queued = 32, 0
     return {
         "ok": True, "time": iso(), "pid": os.getpid(),
         "accounts": pool.counts(),
@@ -866,8 +987,16 @@ def health(ctx):
         "active_account": pool.current_id(),
         "models": [a["name"] for a in ctx["models"].get("aliases") or []],
         "tasks_running": tasks["n"] if tasks else 0,
+        "tasks_queued": queued,
+        "image_queue": {"queued": queued, "limit": qlimit},
+        "recent": recent,
         "inflight": pool.total_inflight(),
+        # 上游连接池：idle>0 说明下个请求不用再付 TLS 握手（见 cap/chat.py 的池）
+        "upstream_pool": chat_cap.pool_stats(),
+        # 模型自动探测：at=上次结果时间，auto=那次是不是自动跑的，enabled=配置开关
+        "slot_probe": slot_probe_status(ctx),
         "last_cleanup": ctx.get("last_cleanup"),
+        "last_backup": ctx.get("last_backup"),
         "uskey": _uskey_brief(),
         # 风控熔断状态：paused=true 时所有对话请求直接 503，不碰上游
         "risk": risk_cap.status(),
@@ -974,7 +1103,7 @@ def images_list(ctx, q="", limit=60, offset=0):
             "prompt": r["prompt"] or "",
             "model": r["model"] or "",
             "size": r["size"] or "",
-            "url": "/files/" + r["file"],
+            "url": ("/files/" + r["file"]) if r["file"] else "",
             "file": r["file"],
             "bytes": size_bytes,
             "created": int(created),
@@ -992,8 +1121,31 @@ def images_list(ctx, q="", limit=60, offset=0):
                     total_bytes += os.path.getsize(fp)
             except OSError:
                 pass
-    return {"items": items, "total": total, "offset": offset, "limit": limit,
-            "page_bytes": page_bytes, "total_bytes": total_bytes, "keep_days": keep}
+    # 失败记录单独一列，不混进分页：它们没有文件，不该算进「图片 N 张」，
+    # 但控制台要能看见并一键重试。只给最近 20 条，老的由 cleanup 按天清。
+    failed = []
+    # 只看最近一周、最多 5 条：失败记录不带文件，翻旧账没有意义，多了反而挡路。
+    fwhere = "WHERE state='failed' AND updated_at > ?"
+    fargs = [now() - 7 * 86400]
+    if q:
+        fwhere += " AND (prompt LIKE ? OR model LIKE ? OR id LIKE ?)"
+        fargs += ["%" + q + "%"] * 3
+    for r in store.q("SELECT id,prompt,model,size,state,created_at,error FROM tasks "
+                     + fwhere + " ORDER BY updated_at DESC LIMIT 5", tuple(fargs)):
+        failed.append({
+            "id": r["id"],
+            "prompt": r["prompt"] or "",
+            "model": r["model"] or "",
+            "size": r["size"] or "",
+            "url": "",
+            "bytes": 0,
+            "created": int(float(r["created_at"] or 0)),
+            "state": "failed",
+            "error": r["error"] or "未知原因",
+        })
+    return {"items": items, "failed": failed, "total": total, "offset": offset, "limit": limit,
+            "page_bytes": page_bytes, "total_bytes": total_bytes, "keep_days": keep,
+            "sizes": [int(x) for x in (ctx["config"].get("image_sizes") or [])]}
 
 
 def image_delete(ctx, task_id):
@@ -1013,6 +1165,150 @@ def image_delete(ctx, task_id):
             raise AdminError(500, "删文件失败：%s" % e)
     store.x("DELETE FROM tasks WHERE id=?", (task_id,))
     return {"ok": True, "id": task_id, "file_removed": removed}
+
+
+def images_delete_many(ctx, body=None):
+    """批量删图：body 里给 ids 数组，逐张删文件 + 删记录。
+
+    单张失败不影响其他张，失败的进 failed 里带原因。最多一次 500 张，
+    免得一条请求干太久把控制台连接拖死。
+    """
+    store = ctx["store"]
+    files_dir = ctx["files_dir"]
+    ids = (body or {}).get("ids") or []
+    if not isinstance(ids, list):
+        raise AdminError(400, "ids 要是数组")
+    ids = [str(x).strip() for x in ids if str(x or "").strip()]
+    if not ids:
+        raise AdminError(400, "没给要删的 id")
+    if len(ids) > 500:
+        raise AdminError(400, "一次最多删 500 张，这次给了 %d 张" % len(ids))
+    deleted, failed, freed = [], [], 0
+    for task_id in ids:
+        row = store.q1("SELECT id,file FROM tasks WHERE id=?", (task_id,))
+        if row is None:
+            failed.append({"id": task_id, "error": "没有这张图"})
+            continue
+        size = 0
+        if row["file"]:
+            p = os.path.join(files_dir, os.path.basename(row["file"]))
+            try:
+                if os.path.isfile(p):
+                    size = os.path.getsize(p)
+                    os.remove(p)
+            except OSError as e:
+                failed.append({"id": task_id, "error": "删文件失败：%s" % e})
+                continue
+        store.x("DELETE FROM tasks WHERE id=?", (task_id,))
+        deleted.append(task_id)
+        freed += size
+    return {"ok": True, "deleted": deleted, "failed": failed,
+            "deleted_n": len(deleted), "bytes_freed": freed}
+
+
+def images_active(ctx):
+    """控制台用的在途清单：queued / submitted / working 三种状态都算在飞。"""
+    rows = ctx["store"].q(
+        "SELECT id,prompt,size,state,created_at FROM tasks "
+        "WHERE state IN ('queued','submitted','working') ORDER BY created_at LIMIT 50")
+    items = [{
+        "id": r["id"],
+        "prompt": r["prompt"] or "",
+        "size": r["size"] or "",
+        "state": r["state"],
+        "created": int(float(r["created_at"] or 0)),
+        "queue_pos": (ctx["tasks"].queue_pos(r["id"], r["created_at"])
+                      if r["state"] == "queued" else None),
+    } for r in rows]
+    # 最近 5 分钟失败的：控制台要能立刻说"这一张没成"，而不是等用户发现卡没了。
+    lost = ctx["store"].q(
+        "SELECT id,prompt,error,updated_at FROM tasks "
+        "WHERE state='failed' AND updated_at > ? ORDER BY updated_at DESC LIMIT 5",
+        (now() - 300,))
+    failed = [{
+        "id": r["id"],
+        "prompt": r["prompt"] or "",
+        "error": r["error"] or "未知原因",
+        "updated": int(float(r["updated_at"] or 0)),
+    } for r in lost]
+    return {"ok": True, "items": items, "n": len(items), "failed_recent": failed}
+
+
+def image_cancel(ctx, task_id):
+    """取消一张在途的图。queued 直接撤；已提交的只能本地放弃（上游可能已计费）。"""
+    try:
+        task = ctx["tasks"].cancel(task_id)
+    except KeyError:
+        raise AdminError(404, "没有这个任务：%s" % task_id)
+    except ValueError as e:
+        raise AdminError(400, str(e))
+    return {"ok": True, "task": task}
+
+
+def image_retry(ctx, task_id):
+    """失败/取消/已完成的任务，按原提示词和尺寸再提交一次。"""
+    row = ctx["store"].q1("SELECT * FROM tasks WHERE id=?", (task_id,))
+    if row is None:
+        raise AdminError(404, "没有这个任务：%s" % task_id)
+    if row["state"] in ("queued", "submitted", "working"):
+        raise AdminError(400, "这张还在跑，先取消再重试")
+    try:
+        task = ctx["tasks"].submit(row["prompt"] or "", row["size"] or "",
+                                   client_key="", model=row["model"] or "marvis-image")
+    except Exception as e:
+        if e.__class__.__name__ == "TaskQueueFull":
+            raise AdminError(429, "%s；等前面几张跑完再提交" % e)
+        raise AdminError(500, "提交失败：%s" % e)
+    return {"ok": True, "task": task}
+
+
+def _console_size(raw, allowed):
+    """控制台填的尺寸归一成 "宽x高"；正方形必须落在 image_sizes 白名单里。"""
+    if "x" in raw:
+        a, _, b = raw.partition("x")
+        try:
+            w, h = int(a), int(b)
+        except ValueError:
+            raise AdminError(400, "尺寸格式不对，写 1024 或 1024x768")
+    else:
+        try:
+            w = h = int(raw)
+        except ValueError:
+            raise AdminError(400, "尺寸要传整数，例如 1024")
+    if allowed and w == h and w not in allowed:
+        raise AdminError(400, "尺寸只能是 %s 之一（或 宽x高）" % " / ".join(str(x) for x in allowed))
+    return "%dx%d" % (w, h)
+
+
+def images_generate(ctx, body=None):
+    """控制台里直接生图。
+
+    不走 /v1：那条路要客户端 key，而控制台本身已经被 admin 门锁着。
+    直接复用 TaskManager，和 /v1/images/generations 落的是同一条队列、同一张表，
+    所以这里提交的图，跟 API 提交的图在「图片」页里没有区别。
+    """
+    body = body or {}
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise AdminError(400, "提示词不能为空")
+    if len(prompt) > 2000:
+        raise AdminError(400, "提示词太长了（最多 2000 字）")
+    cfg = ctx["config"]
+    allowed = [int(x) for x in (cfg.get("image_sizes") or [])]
+    raw = str(body.get("size") or "").strip().lower()
+    # 「随机」= 不写尺寸，让上游自己挑。前端传空串，也认 random/auto/随机 这些写法。
+    if raw in ("", "random", "auto", "随机", "自动"):
+        size = ""
+    else:
+        size = _console_size(raw, allowed)
+    model = str(body.get("model") or "marvis-image").strip() or "marvis-image"
+    try:
+        task = ctx["tasks"].submit(prompt, size, client_key="", model=model)
+    except Exception as e:
+        if e.__class__.__name__ == "TaskQueueFull":
+            raise AdminError(429, "%s；等前面几张跑完再提交" % e)
+        raise AdminError(500, "提交失败：%s" % e)
+    return {"ok": True, "task": task}
 
 
 def cleanup(ctx):
@@ -1039,11 +1335,33 @@ def cleanup(ctx):
     store.x("DELETE FROM sessions", ())
     # tasks 只增不减，老记录一并清掉（只删已终态、且超过保留期的）
     task_keep = int(ctx["config"].get("task_keep_days") or 90)
-    store.x("DELETE FROM tasks WHERE state IN ('completed','failed') AND created_at < ?",
+    # canceled 也是终态：不一起清掉的话，取消过的行会永久留在库里。
+    store.x("DELETE FROM tasks WHERE state IN ('completed','failed','canceled') AND created_at < ?",
             (now() - task_keep * 86400,))
     removed_tasks = store.conn().execute("SELECT changes()").fetchone()[0]
+    # 只删行不回收页，库文件会一直胖着。free list 超过阈值时做一次增量回收，
+    # 不阻塞请求，也不用独占锁整库 VACUUM。
+    vacuumed = 0
+    try:
+        free_pages = int(store.conn().execute("PRAGMA freelist_count").fetchone()[0] or 0)
+        page_size = int(store.conn().execute("PRAGMA page_size").fetchone()[0] or 4096)
+        free_bytes = free_pages * page_size
+        auto = int(store.conn().execute("PRAGMA auto_vacuum").fetchone()[0] or 0)
+        if auto == 2 and free_bytes > 8 * 1024 * 1024:
+            # 开过 incremental 模式才能边跑边回收
+            store.conn().execute("PRAGMA incremental_vacuum")
+            store.conn().commit()
+            vacuumed = free_pages
+        elif auto == 0 and free_bytes > 32 * 1024 * 1024:
+            # 默认模式只能整库 VACUUM（会拿排他锁），阈值放高、失败就算了
+            store.conn().execute("VACUUM")
+            store.conn().commit()
+            vacuumed = free_pages
+    except Exception:
+        pass
     result = {"ok": True, "removed_files": removed, "removed_tasks": removed_tasks,
               "removed_usage": kept_usage, "usage_keep_days": usage_keep,
+              "vacuumed_pages": vacuumed,
               "keep_days": keep, "at": iso()}
     ctx["last_cleanup"] = result
     return result
@@ -1133,6 +1451,16 @@ def metrics_text(ctx, window=60):
         pass
     for r in ctx["store"].q("SELECT state, COUNT(*) n FROM tasks GROUP BY state"):
         out.append('marvis_tasks{state="%s"} %d' % (_esc(r["state"]), r["n"]))
+
+    # 首字延迟单列：对话体验主要卡在第一个 token，总耗时会被长输出稀释。
+    ttft = [int(x["ttft_ms"]) for x in ctx["store"].q(
+        "SELECT ttft_ms FROM usage WHERE at >= ? AND ttft_ms > 0 ORDER BY ttft_ms", (since,))]
+    for q in (0.5, 0.9, 0.99):
+        out.append('marvis_ttft_ms{quantile="%s"} %d' % (q, _quantile(ttft, q)))
+
+    # 连续 401 计数：>0 的号就是「快过期了」，告警可以直接盯这条。
+    for r in ctx["store"].q("SELECT id, auth_fails FROM accounts WHERE auth_fails > 0 ORDER BY id"):
+        out.append('marvis_auth_fails{account="%d"} %d' % (int(r["id"]), int(r["auth_fails"])))
 
     started = ctx.get("started") or 0
     out.append("marvis_uptime_seconds %d" % (int(time.time() - started) if started else 0))

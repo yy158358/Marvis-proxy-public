@@ -92,8 +92,8 @@ export default {
 
       const passed = probedSlots.filter((it) => it.ok).length;
       const metaText = probedAt
-        ? `探测 ${probedSlots.length} 个槽位 · ${passed}/${probedSlots.length} 通 · 探于 ${fmtProbeAt(probedAt)}${probe.account ? `（#${probe.account.id}）` : ''}`
-        : '还没探测过，下面的「真实模型」是空的';
+        ? `探测 ${probedSlots.length} 个槽位 · ${passed}/${probedSlots.length} 通 · 探于 ${fmtProbeAt(probedAt)}${probe.account ? `（#${probe.account.id}）` : ''}${probe.auto ? ' · 自动' : ' · 手动'}`
+        : '还没自动探测过，下面的「真实模型」是空的；等启动后的第一轮，或点右边的按钮';
 
       const probeBtn = h(`<button class="btn btn-sm" id="probe-slots">${probedAt ? '重新探测' : '探测槽位'}</button>`);
 

@@ -105,6 +105,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
   min-height: 100vh;
+  /* 关键：内容不足一屏时，默认的 align-content:stretch 会把自动行也撑满剩余高度，
+     顶栏就会被拉成一大块，页面顶部出现空白（窄屏尤其明显） */
+  align-content: start;
 }
 
 /* --- 左栏：工程图标题栏 --- */
@@ -194,6 +197,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .nav-item.is-active .nav-en { color: var(--ink-3); }
 
 .rail-foot { margin-top: auto; }
+
+/* 只在窄屏显示的补充信息（密钥卡片里的调用次数） */
+.only-mobile { display: none; }
 
 /* --- 右画布 --- */
 .canvas {
@@ -959,6 +965,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .rail {
     position: static;
     height: auto;
+    /* 网格会把这一项拉成整行高；不写 start 的话，行高一旦大于内容，
+       flex 的多行在 align-content:stretch 下会被摊开，标题与导航之间出现大片空白 */
+    align-self: start;
+    align-content: flex-start;
     flex-direction: row;
     align-items: center;
     flex-wrap: wrap;
@@ -1696,6 +1706,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .tbl.is-keys td:nth-child(3) { grid-column: 1 / -1; grid-row: 3; }
   .tbl.is-keys td:nth-child(7) { grid-column: 1; grid-row: 4; align-self: center; }
   .tbl.is-keys td:nth-child(8) { grid-column: 2; grid-row: 4; justify-self: end; }
+  /* 没填备注的行不占那一格，最近使用与操作直接上提一行，别留一条只写着「—」的空行 */
+  .tbl.is-keys tr.no-remark td:nth-child(3) { display: none; }
+  .tbl.is-keys tr.no-remark td:nth-child(7),
+  .tbl.is-keys tr.no-remark td:nth-child(8) { grid-row: 3; }
+  .tbl.is-keys .only-mobile { display: inline; }
   .tbl.is-keys td:nth-child(5), .tbl.is-keys td:nth-child(6) { display: none; }
   .tbl.is-keys .key-mask + .btn { margin-left: 6px; }
   .acc-item .acc-acts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -1763,6 +1778,160 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .img-expire { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
 .img-expire.is-soon { color: var(--vermilion); }
 
+/* ---- 图片勾选与批量删除 ---- */
+.img-card { position: relative; }
+/* 只有点了「批量删除」进入选择模式，才把左上角的勾选圈铺出来 */
+.img-grid.is-picking .img-pick { display: block; }
+.img-card.is-picked {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.img-pick {
+  display: none;
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
+  cursor: pointer;
+}
+.img-pick input {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+.img-pick-box {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(25, 23, 20, 0.35);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transition: background 0.12s, border-color 0.12s;
+}
+.img-pick-box::after {
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 4px;
+  width: 6px;
+  height: 11px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) scale(0.6);
+  opacity: 0;
+  transition: opacity 0.12s, transform 0.12s;
+}
+.img-pick input:checked + .img-pick-box {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.img-pick input:checked + .img-pick-box::after { opacity: 1; transform: rotate(45deg) scale(1); }
+.img-pick input:focus-visible + .img-pick-box { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.pickbar {
+  position: sticky;
+  top: 6px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  margin: 0 0 12px;
+  background: var(--paper-raised);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: var(--card-shadow);
+  font-size: 12.5px;
+}
+.pickbar[hidden] { display: none; }
+.pickbar-info { flex: 1; min-width: 120px; color: var(--ink-2); }
+.pickbar-info b { font-family: var(--mono); color: var(--ink); }
+.pickbar .btn { flex: none; }
+
+/* 读取中的遮罩：数据没回来时盖住旧网格，别让人以为按钮没反应。
+   绝对定位，不参与布局，所以不会引起页面跳动。 */
+.img-wrap { position: relative; min-height: 120px; }
+.img-busy {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: rgba(243, 241, 235, 0.72);
+  backdrop-filter: blur(1.5px);
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.img-busy[hidden] { display: none; }
+.img-spin {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--rule);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: img-spin 0.7s linear infinite;
+}
+@keyframes img-spin { to { transform: rotate(360deg); } }
+
+/* 整屏看图：黑底、图按比例缩到窗口内，点任意处或 Esc 退出 */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(18, 16, 14, 0.94);
+  cursor: zoom-out;
+  padding: 16px;
+  animation: lightbox-in 0.16s var(--ease-out) both;
+}
+.lightbox img {
+  max-width: 100%;
+  max-height: calc(100% - 48px);
+  object-fit: contain;
+  border-radius: 4px;
+  cursor: default;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+}
+.lightbox-x {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  right: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.lightbox-cap {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  font-family: var(--mono);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes lightbox-in { from { opacity: 0; } to { opacity: 1; } }
+
 .img-thumb { cursor: zoom-in; }
 .img-thumb:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .img-card.is-broken .img-thumb::after {
@@ -1770,4 +1939,57 @@ button, input, select, textarea { font: inherit; color: inherit; }
   position: absolute; inset: 0;
   display: flex; align-items: center; justify-content: center;
   font-size: 12px; color: var(--ink-3);
+}
+
+/* ---------- 图片页的生成区 ----------
+   放在产物清单上面：提示词 + 尺寸 + 生成。提交只负责入队，
+   真正的进度由下面的在途占位卡和 3 秒轮询体现。 */
+.genbox {
+  border: 1px solid var(--rule-soft);
+  background: var(--paper-raised);
+  padding: 14px 16px 16px;
+}
+.genbox-body { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.gen-prompt {
+  width: 100%;
+  min-height: 62px;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.5;
+}
+.gen-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gen-size { width: auto; min-width: 116px; }
+.gen-hint { font-size: 11.5px; color: var(--ink-3); }
+
+/* 在途卡片：缩略图位置放转圈，不占额外高度 */
+.img-grid[hidden] { display: none; }
+.img-card.is-pending { opacity: 0.9; }
+.img-card.is-pending .img-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--paper-sunken);
+}
+.img-card.is-pending .img-pick { display: none !important; }
+.img-card.is-pending .img-foot { justify-content: flex-end; }
+
+/* 失败的任务：没有缩略图，占位图 + 错误原因 + 重试 */
+.img-card.is-failed { border-color: color-mix(in srgb, var(--danger, #b4452f) 30%, var(--rule-soft)); }
+.img-card.is-failed .img-thumb {
+  display: flex; align-items: center; justify-content: center;
+  background: var(--paper-sunken); cursor: default;
+}
+.img-fail {
+  width: 28px; height: 28px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid color-mix(in srgb, var(--danger, #b4452f) 45%, transparent);
+  color: var(--danger, #b4452f); font-weight: 600;
+}
+.img-error {
+  margin: 4px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--danger, #b4452f);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+@media (max-width: 720px) {
+  .genbox { padding: 12px; }
+  .gen-hint { width: 100%; }
 }
