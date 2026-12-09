@@ -2,7 +2,7 @@
 
 # 马维斯反代
 
-**Marvis-proxy** — 把马维斯账号里的对话与文生图，封装成本机可用的 OpenAI / Anthropic 兼容接口
+**Marvis-proxy** — 把马维斯账号里的对话与文生图，封装成本机可用的 OpenAI / Anthropic 兼容接口，可一键接入 Magpie
 
 [![Release](https://img.shields.io/github/v/release/yy158358/Marvis-proxy-public?sort=semver&style=flat-square&color=1f6feb)](https://github.com/yy158358/Marvis-proxy-public/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square)](LICENSE) [![Python](https://img.shields.io/badge/python-3.8%2B-1f6feb?style=flat-square)](https://www.python.org/) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android%20%7C%20Docker-6e7781?style=flat-square)](https://github.com/yy158358/Marvis-proxy-public#安装)
 
@@ -10,6 +10,7 @@
 
 - 🖥 **平台** — Windows · Linux（x86_64 / aarch64）· Android（Termux / PRoot）· Docker；macOS 与 32 位 ARM 没有出票通道
 - 🔌 **客户端** — 任何能填 Base URL + API Key 的 OpenAI / Anthropic 兼容客户端，以及脚本里的 `openai` / `anthropic` SDK
+- 🧩 **网关** — 可作为 [Magpie](https://github.com/yetone/magpie) 的上游，Claude Code、Codex 等 Agent 统一选模型（见 [接入 Magpie](#接入-magpie)）
 - 📦 **依赖** — 无。Python 3.8+ 标准库，拷过去就能跑，默认只监听 `127.0.0.1`
 - 🔐 **数据** — 配置、账号、日志、生成的文件全在本机 SQLite，不外发
 
