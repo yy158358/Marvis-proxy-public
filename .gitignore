@@ -14,9 +14,10 @@ serve.pid
 *.log
 *.log.1
 
-# 每台机器自己的运行配置（仓库里只放 config.example.json）
+# 每台机器自己的运行配置与模型表（仓库里只放 *.example.json，首次启动自动生成）
 config.json
 config.local.json
+models.json
 
 # 设备指纹与密钥（每台机器不同，由首次启动自动生成）
 qimei36.txt
