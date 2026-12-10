@@ -221,6 +221,9 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 
 环境变量优先级高于配置文件：`MARVIS_QIMEI36`、`MARVIS_CONFIG`、`MARVIS_DATA_DIR`、`MARVIS_HOST`、`MARVIS_PORT`、`MARVIS_ADMIN_TOKEN`、`MARVIS_SHIM_DIR`、`MARVIS_USKEY_BACKEND`。
 
+模型表 `models.json` 同样是首次启动自动生成（模板 `models.example.json`），之后升级不会覆盖；
+新版本模板里新增的模型会在启动时自动补进你的表——同名的以你为准，你删过的不会被塞回来，写前备份成 `models.json.bak.<时间>`。
+
 
 ## 接入 Magpie
 

@@ -17,7 +17,7 @@ import os
 
 #: 找不到 VERSION 文件时用它。只在「core/ 被单独拷走」这种残包场景下生效，
 #: 正常安装/打包/容器里都能读到文件。改版本时顺手把它一起改，别让它落后。
-FALLBACK_VERSION = "0.3.7"
+FALLBACK_VERSION = "0.3.8"
 
 #: HTTP ``Server:`` 头里的产品名。用 ``名字/版本`` 的常规形式。
 SERVER_ID = "marvis-proxy"

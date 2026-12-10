@@ -314,18 +314,126 @@ def load_config():
 _MCACHE = {"path": "", "mtime": -1.0, "obj": None}
 
 
+def _models_names(obj):
+    """模板指纹只算别名 name 集合：模板加了新模型指纹才变，改描述不会触发合并。"""
+    names = [str(a.get("name") or "") for a in (obj.get("aliases") or []) if isinstance(a, dict)]
+    return sorted(n for n in names if n)
+
+
+def _models_template_hash(obj):
+    import hashlib
+    return hashlib.sha1("\n".join(_models_names(obj)).encode("utf-8")).hexdigest()[:16]
+
+
+def _merge_template(cur, tpl, skip=None):
+    """把模板里「当前表没有、用户也没有主动删过」的条目补进去。
+    同名的用户版本一律不动。返回补入的别名列表，方便启动时打日志。"""
+    skip = skip or set()
+    added = []
+    have = {str(a.get("name") or "") for a in (cur.get("aliases") or []) if isinstance(a, dict)}
+    for a in tpl.get("aliases") or []:
+        n = str(a.get("name") or "") if isinstance(a, dict) else ""
+        if n and n not in have and n not in skip:
+            cur.setdefault("aliases", []).append(a)
+            have.add(n)
+            added.append(n)
+    have_c = {str(a.get("name") or "") for a in (cur.get("claude_aliases") or []) if isinstance(a, dict)}
+    for a in tpl.get("claude_aliases") or []:
+        n = str(a.get("name") or "") if isinstance(a, dict) else ""
+        if n and n not in have_c and n not in skip:
+            cur.setdefault("claude_aliases", []).append(a)
+            have_c.add(n)
+    budgets = cur.get("slot_budgets")
+    if isinstance(budgets, dict) and isinstance(tpl.get("slot_budgets"), dict):
+        for k, v in tpl["slot_budgets"].items():
+            if k not in skip:
+                budgets.setdefault(k, v)
+    return added
+
+
 def _ensure_models(config=None):
-    """首次运行：models.json 不存在时从 models.example.json 复制一份。
-    发布包里只放模板，用户的修改永远不会被升级覆盖。"""
+    """首次运行从模板生成 models.json；之后每次启动做两件事：
+    ①记下用户主动删掉的条目（`_removed`），以后升级不会把它们塞回来；
+    ②模板指纹变了就把新增条目增量补进去（`_known` 记录上次模板有哪些）。
+    用户的同名条目、自定义条目、删除操作永远优先。"""
+    import shutil, time
     default = os.path.join(ROOT, "models.json")
+    tpl_path = os.path.join(ROOT, "models.example.json")
+    tpl = None
+    if os.path.isfile(tpl_path):
+        try:
+            tpl = json.load(open(tpl_path, encoding="utf-8-sig"))
+        except Exception as e:
+            print("读 models.example.json 失败，跳过模板逻辑：%s" % e)
     if not os.path.isfile(default):
-        tpl = os.path.join(ROOT, "models.example.json")
-        if os.path.isfile(tpl):
-            import shutil
-            shutil.copy(tpl, default)
-            print("models.json 不存在，已从 models.example.json 生成")
-        else:
-            print("models.example.json 也不存在，模型表将为空 —— 请创建 models.json 或恢复模板")
+        if tpl is None:
+            print("models.json 与 models.example.json 都不存在，模型表将为空 —— 请创建 models.json 或恢复模板")
+            return default
+        cur = dict(tpl)
+        cur["_template"] = _models_template_hash(tpl)
+        cur["_known"] = _models_names(tpl)
+        cur["_removed"] = []
+        with open(default, "w", encoding="utf-8") as f:
+            json.dump(cur, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        print("models.json 不存在，已从 models.example.json 生成")
+        return default
+    if tpl is None or not isinstance(tpl, dict):
+        return default
+    try:
+        cur = json.load(open(default, encoding="utf-8-sig"))
+    except Exception as e:
+        print("读 models.json 失败，跳过模板合并：%s" % e)
+        return default
+    if not isinstance(cur, dict):
+        return default
+
+    cur_names = {str(a.get("name") or "") for a in (cur.get("aliases") or []) if isinstance(a, dict)}
+    removed = [str(n) for n in (cur.get("_removed") or []) if isinstance(n, str)]
+    changed = False
+    known_prev = [str(n) for n in (cur.get("_known") or []) if isinstance(n, str)]
+    for n in known_prev:
+        if n and n not in cur_names and n not in removed:
+            removed.append(n)
+            changed = True
+
+    tpl_names = _models_names(tpl)
+    added = []
+    if cur.get("_template") != _models_template_hash(tpl):
+        added = _merge_template(cur, tpl, skip=set(removed))
+        cur["_template"] = _models_template_hash(tpl)
+        changed = True
+    if list(cur.get("_known") or []) != tpl_names:
+        cur["_known"] = tpl_names
+        changed = True
+    if (cur.get("_removed") or []) != removed:
+        cur["_removed"] = removed
+        changed = True
+    if not changed:
+        return default
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bak = default + ".bak." + stamp
+    n = 1
+    while os.path.exists(bak):          # 同一秒内多次写（升级+手改）不要互相覆盖
+        bak = "%s.bak.%s-%d" % (default, stamp, n)
+        n += 1
+    try:
+        shutil.copyfile(default, bak)
+        with open(default, "w", encoding="utf-8") as f:
+            json.dump(cur, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+    except Exception as e:
+        print("模板合并写回失败，models.json 保持原样：%s" % e)
+        return default
+    if added:
+        print("models.json 已补入模板新增的 %d 个模型：%s（备份 %s）"
+              % (len(added), ", ".join(added), os.path.basename(bak)))
+    elif removed:
+        print("models.json 已记录 %d 个你删掉的模型，升级不会再加回来（备份 %s）"
+              % (len(removed), os.path.basename(bak)))
+    else:
+        print("models.json 模板指纹已更新（备份 %s）" % os.path.basename(bak))
     return default
 
 
