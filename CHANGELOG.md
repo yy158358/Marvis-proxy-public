@@ -4,6 +4,9 @@
 
 ## 0.3.8 — 2026-12-10
 
+- 修 `/v1/messages` 的 token 口径：`input_tokens` 以前直接塞上游「含缓存的总量」，又单列 `cache_read_input_tokens`，按 Anthropic 规范相加的客户端会把输入算成两倍（实测真实 2031，客户端读到 3951）。现在 `input_tokens` 只算新增输入（2031−1920=111），另补 `cache_creation_input_tokens: 0`。
+- 流式 `message_start` 的 `input_tokens` 估算分语种：以前一律「字符数 ÷ 2」，英文高估 2.2 倍；现在英文按 4.4 字符/token、中文按 1.5 字/token、JSON 按 3.5 字符/token，实测英文偏差 0.7%、中文 +14.9%。同上，`count_tokens` 一起变准。
+- 流式 `message_delta` 额外带上真实 `input_tokens` / `cache_read_input_tokens`（非标准字段，客户端可据此校正首帧估算）。
 - 修升级丢模型：以前 `models.json` 已存在就不会再看模板，新版本加的模型永远进不来；现在启动会比对模板指纹，把「你表里没有的」条目增量补进去（同名以你为准，你删过的记进 `_removed` 不再复活），写前备份 `models.json.bak.<时间>`。
 - 顺带：改模型描述不再触发合并（指纹只算别名 name 集合）。
 

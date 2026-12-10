@@ -192,6 +192,8 @@ def to_anthropic(obj, model_name, input_tokens=0, with_thinking=False):
     if not blocks:
         blocks = [{"type": "text", "text": ""}]
     usage = obj.get("usage") or {}
+    cached = O._cache_tokens(usage)
+    prompt_total = int(usage.get("prompt_tokens") or 0)
     return {
         "id": "msg_" + uuid.uuid4().hex[:20],
         "type": "message",
@@ -201,38 +203,74 @@ def to_anthropic(obj, model_name, input_tokens=0, with_thinking=False):
         "stop_reason": STOP_MAP.get(choice.get("finish_reason"), "end_turn"),
         "stop_sequence": None,
         "usage": {
-            "input_tokens": int(usage.get("prompt_tokens") or input_tokens or 0),
+            # Anthropic 口径：input_tokens 指「不含缓存的新增输入」，
+            # 总量 = input_tokens + cache_read_input_tokens。
+            # 上游（OpenAI 形状）的 prompt_tokens 是含缓存的总量，直接塞进去会让
+            # 按规范相加的客户端双算（实测 111 + 1920 被算成 2031 + 1920）。
+            "input_tokens": max(0, (prompt_total - cached) if prompt_total
+                                else int(input_tokens or 0) - cached),
             "output_tokens": int(usage.get("completion_tokens") or 0),
-            "cache_read_input_tokens": int(((usage.get("prompt_tokens_details") or {})
-                                            .get("cache_read_tokens")) or 0),
+            "cache_read_input_tokens": cached,
+            "cache_creation_input_tokens": 0,
         },
     }
 
 
+_CJK_RANGES = ((0x3040, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
+               (0xAC00, 0xD7AF), (0xF900, 0xFAFF), (0xFF00, 0xFF60))
+
+
+def _is_cjk(ch):
+    o = ord(ch)
+    for lo, hi in _CJK_RANGES:
+        if lo <= o <= hi:
+            return True
+    return False
+
+
+def _text_tokens(text):
+    """实测：英文约 4.4 字符/token，中文约 1.5 字/token。分开算比一律 /2 准得多。"""
+    cjk = 0
+    for ch in text:
+        if _is_cjk(ch):
+            cjk += 1
+    return cjk / 1.5 + (len(text) - cjk) / 4.4
+
+
 def estimate_tokens(body):
-    """粗略估算 input_tokens：实测中文约 2 字符 = 1 token，英文约 4 字符 = 1 token。"""
-    total_chars = 0
+    """估算 input_tokens。上游只在最后一包给真实 usage，流式首帧必须提前发，
+    所以这里只能是估算：字符按语种分开算，JSON 结构另按 3.5 字符/token。"""
+    parts = []
+
+    def add(text, is_json=False):
+        if text:
+            parts.append((text, is_json))
+
     system = body.get("system")
     if isinstance(system, str):
-        total_chars += len(system)
+        add(system)
     elif isinstance(system, list):
-        total_chars += len(_content_text(system))
+        add(_content_text(system))
     for m in body.get("messages") or []:
         c = m.get("content")
         if isinstance(c, str):
-            total_chars += len(c)
+            add(c)
         elif isinstance(c, list):
             for b in c:
-                if b.get("type") == "text":
-                    total_chars += len(b.get("text") or "")
-                elif b.get("type") == "tool_result":
+                t = b.get("type")
+                if t == "text":
+                    add(b.get("text") or "")
+                elif t == "tool_result":
                     cc = b.get("content")
-                    total_chars += len(cc) if isinstance(cc, str) else len(_content_text(cc))
-                elif b.get("type") == "tool_use":
-                    total_chars += len(json.dumps(b.get("input") or {}, ensure_ascii=False))
+                    add(cc if isinstance(cc, str) else _content_text(cc))
+                elif t == "tool_use":
+                    add(json.dumps(b.get("input") or {}, ensure_ascii=False), True)
     for t in body.get("tools") or []:
-        total_chars += len(json.dumps(t, ensure_ascii=False))
-    return max(1, int(total_chars / 2))
+        add(json.dumps(t, ensure_ascii=False), True)
+    total = 0.0
+    for text, is_json in parts:
+        total += (len(text) / 3.5) if is_json else _text_tokens(text)
+    return max(1, int(round(total)))
 
 
 # ---------------- 入口 ----------------
@@ -391,9 +429,16 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
         if tool_state and stop_reason in (None, "end_turn"):
             stop_reason = "tool_use"
         ctx["pool"].on_success(acc["id"])
+        d_usage = {"output_tokens": int(usage.get("completion_tokens") or 0)}
+        d_cached = O._cache_tokens(usage)
+        d_prompt = int(usage.get("prompt_tokens") or 0)
+        if d_prompt:
+            # 非标准但无害：把真实输入量放在最后一帧，客户端可据此校正首帧的估算值
+            d_usage["input_tokens"] = max(0, d_prompt - d_cached)
+            d_usage["cache_read_input_tokens"] = d_cached
         yield ev("message_delta", {"type": "message_delta",
                                    "delta": {"stop_reason": stop_reason or "end_turn", "stop_sequence": None},
-                                   "usage": {"output_tokens": int(usage.get("completion_tokens") or 0)}})
+                                   "usage": d_usage})
         yield ev("message_stop", {"type": "message_stop"})
         finished = True
     finally:
