@@ -11,6 +11,9 @@ name: ci
 # 设备指纹用一段假的 36 位十六进制，只是为了让「通道是否就绪」这一判定成立。
 on:
   push:
+    # 只认分支：打 tag 时由 release.yml 复用本工作流跑全量，
+    # 再单独起一次会和 release 抢同一个并发组，把发布任务取消掉。
+    branches: [main]
     paths:
       - "deploy/**"
       - "tools/bionic_shim/**"
