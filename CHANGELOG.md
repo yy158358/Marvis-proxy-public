@@ -9,6 +9,11 @@
 - 流式 `message_delta` 额外带上真实 `input_tokens` / `cache_read_input_tokens`（非标准字段，客户端可据此校正首帧估算）。
 - 修升级丢模型：以前 `models.json` 已存在就不会再看模板，新版本加的模型永远进不来；现在启动会比对模板指纹，把「你表里没有的」条目增量补进去（同名以你为准，你删过的记进 `_removed` 不再复活），写前备份 `models.json.bak.<时间>`。
 - 顺带：改模型描述不再触发合并（指纹只算别名 name 集合）。
+- 修 `role: "developer"` 被上游拒：OpenAI 新版用 `developer` 作为 `system` 的新名字，上游不认识，收到就回 400 `code 3000101 invalid parameter`（实测 `ms=0` 秒拒）。现在发之前逐条把 `developer` 降级成 `system`，其余角色与内容不动；命中时日志打一行 `[norm] developer -> system xN`。
+- 上游 4xx 不再被包成 502「连接上游失败」：状态码、`code`、`param` 原样透传给客户端（同一个坏请求由 502 变成 `400 {"code":"3000101"}`），排查不用再靠猜。
+- 修并发位双重归还：流式请求遇上游 4xx 时，原代码会 `release` 两次，账号并发计数被减成负数；现在改成一进一出（`_rel()` 只生效一次），`ApiError` 透传前也兜底归还。
+- `400 shape` 日志补 `roles=` / `content=` / `tools=` / `max_tokens=`（只记形状不记内容），角色、内容类型这类问题一眼可见。
+- 客户端同时传 `max_tokens` 与 `max_completion_tokens` 时统一只用前者，后者必定丢弃。
 
 ## 0.3.7 — 2026-12-10
 

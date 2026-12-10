@@ -246,9 +246,17 @@ def _classify(ctx, acc, status, raw, payload=None):
                             url = ((part.get("image_url") or {}).get("url") or "")
                             if url.startswith("data:"):
                                 img_bytes += len(url.split(",", 1)[-1]) * 3 // 4
-            sys.stderr.write("[upstream] 400 shape: model=%s msgs=%d imgs=%d img_kb=%.0f keys=%s\n"
+            # 角色与关键参数也记下来：只记形状，不记内容。
+            # 之前 role="developer" 那次就是靠这个才没继续瞎猜（形状里没有角色就查不出）。
+            roles = ",".join(str(m.get("role")) for m in msgs if isinstance(m, dict)) or "-"
+            ctypes_ = ",".join(sorted(set(
+                "arr" if isinstance(m.get("content"), list) else "str"
+                for m in msgs if isinstance(m, dict) and "content" in m))) or "-"
+            sys.stderr.write("[upstream] 400 shape: model=%s msgs=%d imgs=%d img_kb=%.0f keys=%s "
+                             "roles=%s content=%s tools=%d max_tokens=%s\n"
                              % (payload.get("model"), len(msgs), n_img, img_bytes / 1024.0,
-                                ",".join(sorted(payload.keys()))))
+                                ",".join(sorted(payload.keys())), roles[:200], ctypes_,
+                                len(payload.get("tools") or []), payload.get("max_tokens")))
         sys.stderr.flush()
     if status == 401:
         api = ApiError(401, msg or "登录态过期", code or "unauthorized", "authentication_error")
@@ -412,6 +420,25 @@ def _timing_get():
     return dict(getattr(_TL, "t", None) or {})
 
 
+def _norm_roles(messages):
+    """把上游不认的角色降级掉。
+
+    OpenAI 新版的 `developer`（system 的替代写法）上游没有这个角色，
+    原样发过去会直接 400 invalid parameter（code 3000101），实测 ms=0 秒拒。
+    这类请求本身完全合法，只是角色名新，改成 system 就能跑。
+    """
+    out, n = [], 0
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "developer":
+            m = dict(m)
+            m["role"] = "system"
+            n += 1
+        out.append(m)
+    if n:
+        sys.stderr.write("[norm] developer -> system x%d (msgs=%d)\n" % (n, len(out)))
+    return out
+
+
 def chat(ctx, body, client_key):
     pool, config, models = ctx["pool"], ctx["config"], ctx["models"]
     slot, name = resolve_slot(models, body.get("model"))
@@ -422,6 +449,7 @@ def chat(ctx, body, client_key):
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ApiError(400, "messages 必须是非空数组", "invalid_messages", param="messages")
+    messages = _norm_roles(messages)
     want_stream = bool(body.get("stream"))
     session_id = body.get("user") or body.get("session_id") or ""
     kw = dict((k, body.get(k)) for k in PASS_KEYS if k in body and k != "session_id")
@@ -434,9 +462,12 @@ def chat(ctx, body, client_key):
         kw["reasoning_effort"] = _normalize_effort(config, _raw_effort)
     else:
         kw.pop("reasoning_effort", None)
-    # 上游只认 max_tokens；OpenAI 新字段 max_completion_tokens 直接传会被 400（code 3000101）
-    if kw.get("max_completion_tokens") is not None and not kw.get("max_tokens"):
-        kw["max_tokens"] = kw.pop("max_completion_tokens")
+    # 上游只认 max_tokens。max_completion_tokens 是 OpenAI 的新名字，两个都传时容易被上游
+    # 当成重复字段（实测有些模型直接 400 code 3000101）——一律只留 max_tokens，另一个必定丢弃。
+    if kw.get("max_completion_tokens") is not None:
+        if not kw.get("max_tokens"):
+            kw["max_tokens"] = kw["max_completion_tokens"]
+        kw.pop("max_completion_tokens", None)
     if want_stream:
         kw.setdefault("stream_options", None)
         kw.pop("stream_options", None)
@@ -464,6 +495,14 @@ def chat(ctx, body, client_key):
                            "account_busy", "rate_limit_error", headers={"Retry-After": "2"})
         raise ApiError(503, "账号池里没有可用账号，请先在 /admin/login/start 加号", "no_account", "service_unavailable")
     pool.acquire(acc["id"])
+    # 借出的并发位只允许归还一次：多还一次会让计数变负，卡住后续请求。
+    rel_done = False
+
+    def _rel():
+        nonlocal rel_done
+        if not rel_done:
+            rel_done = True
+            pool.release(acc["id"])
 
     # 预算决策：推理模型把 max_tokens 当「思考+正文」总预算，太小时正文一个字都轮不到。
     # 三层 = 分档下限(models.json) / 带图带 tools 事前抬 / 客户端没给时兜底。
@@ -524,7 +563,7 @@ def chat(ctx, body, client_key):
                                          % iso(_until))
                         sys.stderr.flush()
                         _record(ctx, client_key, name, slot, acc, {}, 0, True, st)
-                        pool.release(acc["id"])
+                        _rel()
                         _raise_risk_paused()
                     if st == 403 and attempt == 1:
                         sys.stderr.write("[upstream] 403 首次命中，1.0s 后重试一次（流式）\n")
@@ -542,15 +581,19 @@ def chat(ctx, body, client_key):
                     elif st >= 500:
                         pool.on_server_error(acc["id"])
                     _record(ctx, client_key, name, slot, acc, {}, 0, True, st)
-                    pool.release(acc["id"])
+                    _rel()
                     raise api
                 if grd_level > 0:
                     guard_cap.remember(ctx, grd_fp, grd_level)
                     guard_cap.note_ok()
                 return ("stream", name, slot, acc, resp, {"budget_raised": raised})
             status, hdrs, raw, ms = chat_cap.call(acc, config, payload, ext=dev_ext, meta=meta)
+        except ApiError:
+            # _classify 已经把上游 4xx 翻译成对外的 ApiError（状态码、code、param 都在里面），
+            # 原样抛给客户端；再包一层 502 会让 400 变成「连接上游失败」，排查全靠猜。
+            raise
         except Exception as e:
-            pool.release(acc["id"])
+            _rel()
             sys.stderr.write("[upstream] %s: %s | body_keys=%s\n" % (type(e).__name__, e, sorted(k for k in body)))
             sys.stderr.flush()
             if _is_net_error(e) and attempt < NET_RETRY_MAX:
@@ -561,6 +604,7 @@ def chat(ctx, body, client_key):
                 sys.stderr.flush()
                 time.sleep(delay)
                 pool.acquire(acc["id"])
+                rel_done = False
                 continue
             raise ApiError(502, "连接上游失败：%s" % e, "upstream_unreachable", "server_error")
 
@@ -574,7 +618,7 @@ def chat(ctx, body, client_key):
                     kw["max_tokens"] = new_budget
                     payload = chat_cap.body(slot, messages, want_stream, **kw)
                     continue
-            pool.release(acc["id"])
+            _rel()
             if grd_level > 0:
                 guard_cap.remember(ctx, grd_fp, grd_level)
                 guard_cap.note_ok()
@@ -598,7 +642,7 @@ def chat(ctx, body, client_key):
             sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s\n" % iso(_until))
             sys.stderr.flush()
             _record(ctx, client_key, name, slot, acc, {}, 0, False, status)
-            pool.release(acc["id"])
+            _rel()
             _raise_risk_paused()
         if status == 403 and attempt == 1:
             # 上游偶发 403（像 WAF/风控），换一次机会，不计罚分
@@ -622,7 +666,7 @@ def chat(ctx, body, client_key):
         elif status >= 500:
             pool.on_server_error(acc["id"])
         _record(ctx, client_key, name, slot, acc, {}, 0, want_stream, status)
-        pool.release(acc["id"])
+        _rel()
         raise api
 
 
