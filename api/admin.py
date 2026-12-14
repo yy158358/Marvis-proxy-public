@@ -113,6 +113,7 @@ def _save(ctx, info, source):
     if not info.get("openid") or not info.get("access_token"):
         raise AdminError(400, "缺 openid 或 access_token")
     acc_id = pool.add_account(info, note="added by " + source)
+    pool.wait_qimei36(acc_id)          # 新号在场时先拿到它的设备指纹，探活才有意义
     row = pool.get(acc_id)
     probe = chat_cap.probe({"openid": row["openid"], "access_token": row["access_token"],
                             "guid": row["guid"], "login_type": row["login_type"]}, ctx["config"])

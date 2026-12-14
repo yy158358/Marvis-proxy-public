@@ -211,7 +211,8 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 | `port` | `8088` | 端口 |
 | `data_dir` | `data` | 数据库、日志、生成文件的位置 |
 | `admin_token` | `""` | 管理令牌；留空时本机免鉴权 |
-| `marvis_qimei36` | `""` | 设备指纹，运行期的唯一存放位置 |
+| `marvis_qimei36` | `""` | 全局设备指纹；某个账号的 `accounts.qimei36` 为空时回退到这里 |
+| `auto_qimei36` | `true` | 加号时自动给该账号分配一枚独立指纹（本机有离线生成器才生效，没有就跳过） |
 | `uskey_backend` | `auto` | `auto` / `local` / `qemu` / `ctypes` / `phone` |
 | `shim_dir` | `""` | 垫片目录，空 = 按候选顺序自动探测 |
 | `active_account_id` | `null` | 在岗账号；`null` = 用编号最小的启用号 |
@@ -224,6 +225,19 @@ MARVIS_QIMEI36=<36位十六进制> docker compose -f deploy/docker/docker-compos
 模型表 `models.json` 同样是首次启动自动生成（模板 `models.example.json`），之后升级不会覆盖；
 新版本模板里新增的模型会在启动时自动补进你的表——同名的以你为准，你删过的不会被塞回来，写前备份成 `models.json.bak.<时间>`。
 
+
+### 设备指纹（qimei36）
+
+`tools/qimei36_gen.py` 可以直接向注册接口申请一枚新的 `qimei36`，不需要官方客户端：
+
+```sh
+python3 tools/qimei36_gen.py                     # 随机一台虚拟设备
+python3 tools/qimei36_gen.py --mac 020000abcdef  # 指定网卡地址
+python3 tools/qimei36_gen.py --assign            # 给还没有指纹的账号各分配一枚
+```
+
+同一个 MAC 始终对应同一枚。结果会追加到 `tools/q36_log.tsv`（`--no-log` 关闭）。
+有官方客户端时优先从客户端里取真值（见 `tools/qimei36_fetch.py`），这条是拿不到客户端时的备选。
 
 ## 接入 Magpie
 

@@ -15,9 +15,31 @@
 import sys
 import json
 import os
+import time
 import threading
 
 from core.store import now
+
+_GEN_CACHE = []          # [模块 or None]，按文件路径加载 tools/qimei36_gen.py
+
+
+def _load_qimei_generator():
+    """加载离线 QIMEI36 生成器；文件不存在时返回 None。
+
+    它默认不进公开仓库（见 .gitignore），所以这里必须能优雅地"没有"。
+    """
+    if _GEN_CACHE:
+        return _GEN_CACHE[0]
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "tools", "qimei36_gen.py")
+    mod = None
+    if os.path.exists(path):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("qimei36_gen", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    _GEN_CACHE.append(mod)
+    return mod
 
 
 class Pool(object):
@@ -27,6 +49,7 @@ class Pool(object):
         self._lock = threading.Lock()          # 保护 refresh 单飞
         self._refreshing = set()                # openid
         self._inflight = {}                     # account_id -> 计数
+        self._q36_threads = {}                  # account_id -> 正在分配指纹的线程
 
     # ---------- 增删查 ----------
     def add_account(self, info, note=""):
@@ -47,6 +70,7 @@ class Pool(object):
                 (token, info.get("refresh_token", ""), info.get("guid", ""), info.get("login_type", ""),
                  info.get("appid", ""), info.get("scope", ""), ts, int(info.get("expires_in") or 0),
                  note or "", exists["id"]))
+            self._auto_qimei36(exists["id"])
             return exists["id"]
         cur = self.store.conn().execute(
             "INSERT INTO accounts(openid,access_token,refresh_token,guid,login_type,appid,scope,"
@@ -54,7 +78,63 @@ class Pool(object):
             (openid, token, info.get("refresh_token", ""), info.get("guid", ""),
              info.get("login_type", "QC"), info.get("appid", ""), info.get("scope", ""),
              ts, ts, int(info.get("expires_in") or 0), note))
-        return cur.lastrowid
+        account_id = cur.lastrowid
+        self._auto_qimei36(account_id)
+        return account_id
+
+    def _auto_qimei36(self, account_id):
+        """每次登录（新号入库 / 旧号重新登录）都换一枚独立设备指纹。
+
+        不阻塞加号、失败不影响账号可用：拿不到就留空，回退到全局
+        ``config.marvis_qimei36``。``config.auto_qimei36 = false`` 可关掉。
+        """
+        if not self.config.get("auto_qimei36", True):
+            return
+
+        def work():
+            try:
+                gen = _load_qimei_generator()
+                if gen is None:
+                    sys.stderr.write("[pool] 没有 tools/qimei36_gen.py，账号 #%d 不分配设备指纹\n"
+                                     % account_id)
+                    return
+                t0 = time.time()
+                q36 = ""
+                last = None
+                for attempt in range(3):        # 服务端偶发 -11，重试比放弃划算
+                    try:
+                        q36 = gen.fetch()
+                        if q36:
+                            break
+                    except Exception as e:
+                        last = e
+                        time.sleep(1.0 + attempt)
+                if not q36:
+                    sys.stderr.write("[pool] 账号 #%d 分配设备指纹失败：%r（回退全局值）\n"
+                                     % (account_id, last))
+                    return
+                self.store.x("UPDATE accounts SET qimei36=? WHERE id=?", (q36, account_id))
+                sys.stderr.write("[pool] 账号 #%d 分配设备指纹 %s（%.1fs）\n"
+                                 % (account_id, q36, time.time() - t0))
+            except Exception as e:      # 生成失败绝不能影响加号
+                sys.stderr.write("[pool] 账号 #%d 分配设备指纹失败：%r（回退全局值）\n"
+                                 % (account_id, e))
+
+        old = self._q36_threads.get(account_id)
+        if old is not None and old.is_alive():
+            return                              # 上一次分配还没结束，别叠加申请
+        t = threading.Thread(target=work, name="q36-#%d" % account_id)
+        t.daemon = True
+        self._q36_threads[account_id] = t
+        t.start()
+
+    def wait_qimei36(self, account_id, timeout=8.0):
+        """等后台分配完成（加号后紧接着探活要用对指纹）。超时返回当前值（可能为空）。"""
+        t = self._q36_threads.get(account_id)
+        if t is not None:
+            t.join(max(0.0, timeout))
+        row = self.store.q1("SELECT qimei36 FROM accounts WHERE id=?", (account_id,))
+        return (row["qimei36"] or "").strip() if row else ""
 
     def get(self, account_id):
         return self.store.q1("SELECT * FROM accounts WHERE id=?", (account_id,))
@@ -191,21 +271,38 @@ class Pool(object):
         except Exception:
             return False
 
-    def pick(self, client_key="", session_id=None, respect_limit=False, exclude=None):
+    def pick(self, client_key="", session_id=None, respect_limit=False, exclude=None, reserve=False):
         """返回在岗号那一行，或 None。
 
         2026-12-02 起只有手动模式：永远是在岗号，不轮换、不粘性、不 failover。
         ``respect_limit=True`` 且这个号并发打满时返回 None，由调用方报 503 让人处理。
+        ``reserve=True`` 会在检查并发上限的同一把锁内为所选账号预留一个在途名额；
+        调用方之后必须在 finally 中调用 ``release(account_id)``，且不能再调用 acquire。
+        reserve=True 即使 respect_limit=False 也会检查已配置的并发上限。
         ``exclude`` 只在历史上给 failover 用过，现在命中在岗号即返回 None（= 不换号）。
         """
         row = self._currently_designated()
         if row is None:
             return None
-        if exclude and int(row["id"]) == int(exclude):
+        account_id = int(row["id"])
+        if exclude and account_id == int(exclude):
             return None
-        if respect_limit and self._over_limit(row["id"]):
-            return None
-        self._touch(row["id"])
+
+        if respect_limit or reserve:
+            with self._lock:
+                cap = int(self.config.get("account_max_concurrency") or 0)
+                current = self._inflight.get(account_id, 0)
+                if cap > 0 and current >= cap:
+                    return None
+                if reserve:
+                    self._inflight[account_id] = current + 1
+
+        try:
+            self._touch(account_id)
+        except Exception:
+            if reserve:
+                self.release(account_id)
+            raise
         return row
 
     def _touch(self, account_id):

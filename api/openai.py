@@ -474,7 +474,7 @@ def chat(ctx, body, client_key):
 
     _timing_reset()
     _t_pick = time.time()
-    acc = pool.pick(client_key, session_id, respect_limit=True)
+    acc = pool.pick(client_key, session_id, respect_limit=True, reserve=True)
     _timing_set(pick_ms=int((time.time() - _t_pick) * 1000), slot=slot)
     if acc is None:
         cid = pool.current_id()
@@ -494,8 +494,7 @@ def chat(ctx, body, client_key):
             raise ApiError(429, "所有账号并发已满（account_max_concurrency），请稍后重试",
                            "account_busy", "rate_limit_error", headers={"Retry-After": "2"})
         raise ApiError(503, "账号池里没有可用账号，请先在 /admin/login/start 加号", "no_account", "service_unavailable")
-    pool.acquire(acc["id"])
-    # 借出的并发位只允许归还一次：多还一次会让计数变负，卡住后续请求。
+    # pick(..., reserve=True) 已经原子预留并发名额；后续统一由 _rel()/finally 释放。
     rel_done = False
 
     def _rel():
@@ -593,19 +592,17 @@ def chat(ctx, body, client_key):
             # 原样抛给客户端；再包一层 502 会让 400 变成「连接上游失败」，排查全靠猜。
             raise
         except Exception as e:
-            _rel()
             sys.stderr.write("[upstream] %s: %s | body_keys=%s\n" % (type(e).__name__, e, sorted(k for k in body)))
             sys.stderr.flush()
             if _is_net_error(e) and attempt < NET_RETRY_MAX:
-                # 网络瞬断：账号本身没问题，原地退避重试，不换号、不罚号
+                # 网络瞬断：账号名额在重试期间仍由本请求持有，避免重新 acquire 突破并发上限。
                 delay = NET_RETRY_DELAYS[min(attempt - 1, len(NET_RETRY_DELAYS) - 1)]
                 sys.stderr.write("[net] 上游不可达，%.1fs 后重试（%d/%d）\n"
                                  % (delay, attempt, NET_RETRY_MAX - 1))
                 sys.stderr.flush()
                 time.sleep(delay)
-                pool.acquire(acc["id"])
-                rel_done = False
                 continue
+            _rel()
             raise ApiError(502, "连接上游失败：%s" % e, "upstream_unreachable", "server_error")
 
         _ti = meta.get("_timing") or {}
@@ -760,16 +757,18 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
     first_ms = None    # 首 token 时间（ms，从 t0 起算）
     reason_chars = 0
     usage_latest = None
-    finished = False
+    stream_status = 0
+    upstream_done = False
     live.begin(rid, name, acc["id"])    # 实时输出速度：在途登记
     try:
         for kind, data in chat_cap.iter_sse(resp):
-            if kind in ("ping", "timeout", "error"):
-                # timeout 由 iter_sse 收尾：下游看到的就是「没有 [DONE] 的截断流」
-                continue
             if kind == "done":
+                upstream_done = True
                 break
-            if kind == "other":
+            if kind in ("timeout", "error"):
+                stream_status = 502
+                break
+            if kind in ("ping", "other"):
                 continue
             try:
                 obj = json.loads(data)
@@ -796,7 +795,15 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
                     d.setdefault("role", "assistant")
                     first = False
             yield "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
-        finished = True
+        if not upstream_done:
+            if stream_status == 0:  # EOF without the protocol terminator is truncated too.
+                stream_status = 502
+            try:
+                ctx["pool"].on_server_error(acc["id"])
+            except Exception:
+                pass
+            return
+        stream_status = 200
         ctx["pool"].on_success(acc["id"])
         yield "data: [DONE]\n\n"
     finally:
@@ -818,7 +825,7 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
             # 流式请求的耗时一直是 2.9 这种诡异小数
             total_ms = int((now() - t0) * 1000)
             _record(ctx, client_key, name, slot, acc, u, total_ms, True,
-                    200 if finished else 0,
+                    stream_status,
                     actual_model=(resp.headers.get("Marvis-Actual-Model") or "") if resp else "",
                     ttft_ms=first_ms or 0)
         except Exception:
@@ -952,8 +959,7 @@ def images_generation(ctx, body, client_key=""):
                          % (raw_model, model))
     tasks = ctx["tasks"]
     try:
-        items = [tasks.submit(prompt, str(size), client_key=client_key, model=model)
-                 for _ in range(n)]
+        items = tasks.submit_many(prompt, str(size), n, client_key=client_key, model=model)
     except Exception as e:
         if e.__class__.__name__ == "TaskQueueFull":
             raise ApiError(429, "%s；等前面几张跑完再提交" % e,

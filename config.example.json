@@ -21,6 +21,7 @@
   "marvis_os_version": "",
   "marvis_uskey_bytes": 0,
   "marvis_qimei36": "",
+  "auto_qimei36": true,
   "marvis_client_platform": "",
   "marvis_client_platform_version": "",
   "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
