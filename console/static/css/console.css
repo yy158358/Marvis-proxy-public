@@ -1211,41 +1211,49 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 .acc-item {
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr) 132px;
+  grid-template-columns: minmax(0, 1fr) auto;
   grid-template-areas:
-    "idbox body acts"
-    "quota quota acts";
-  gap: 8px 22px;
-  align-items: center;
-  padding: 13px 16px 12px;
+    "idbox acts"
+    "quota acts";
+  gap: 4px;
+  padding: 9px 16px 8px;
   background: var(--paper-raised);
   border: 1px solid var(--rule);
   border-radius: var(--r);
   box-shadow: var(--card-shadow);
+  cursor: pointer;
 }
+.acc-item:hover { background: rgba(0, 0, 0, 0.018); }
+.acc-item:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 
-/* 中区：今日用量在上、健康信息（上次/在途/余期/备注）紧跟其下一行。
-   够宽时（≥1260）两者并排、健康信息贴右，别让「今日 793 次」和右侧按钮之间空出几百像素。 */
-.acc-body {
-  grid-area: body; min-width: 0;
-  display: flex; flex-direction: column; align-items: flex-start;
-  gap: 3px;
-}
-@media (min-width: 1260px) {
-  .acc-body {
-    display: grid; grid-template-columns: max-content minmax(0, 1fr);
-    align-items: baseline; gap: 0 26px;
-  }
-  .acc-meta { justify-content: flex-end; }
-}
 .acc-item.is-bad { background: linear-gradient(90deg, var(--vermilion-soft), transparent 42%); }
 .acc-item.is-bad .acc-id { color: var(--vermilion); }
 
 /* 左区：第一行身份，第二行额度条，第三行数字 */
 .acc-idbox { grid-area: idbox; min-width: 0; }
+.acc-idline { grid-area: idbox; }
 .acc-idline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .acc-id { font-family: var(--mono); font-size: 13px; font-weight: 700; letter-spacing: 0.03em; }
 .acc-oid { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); letter-spacing: 0.06em; }
+/* 账号级设备指纹：名字后面跟一项，没单独设置时显示「全局」 */
+.acc-q36 { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); letter-spacing: 0.02em; white-space: nowrap; }
+.acc-q36-val { color: var(--ink-2); }
+.acc-q36.is-global { opacity: 0.55; font-style: italic; }
+
+/* 卡片右端：剩余有效期 + 启停按钮 */
+.acc-exp {
+  margin-left: auto; font-family: var(--mono); font-size: 10.5px;
+  color: var(--ink-3); white-space: nowrap; letter-spacing: 0.02em;
+}
+.acc-exp.is-warn { color: var(--amber); }
+.acc-exp.is-bad { color: var(--vermilion); }
+.acc-acts { display: flex; align-items: center; gap: 6px; margin-left: 10px; flex: 0 0 auto; }
+/* 身份行前三列定宽，保证各张卡的「正常」落在同一列 */
+.acc-id { min-width: 30px; }
+.acc-oid { min-width: 84px; }
+.acc-q36 { min-width: 118px; }
+.acc-acts .btn:disabled { opacity: 0.38; cursor: default; }
+.acc-more { font-size: 13px; line-height: 1; padding: 3px 9px; letter-spacing: 0; }
 .acc-weight { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); margin-left: auto; }
 
 .acc-quota { grid-area: quota; min-width: 0; margin-top: 0; }
@@ -1257,54 +1265,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .acc-bar.is-alert > i { background: var(--vermilion); }
 .acc-quota-num {
   font-family: var(--mono); font-size: 11px; color: var(--ink-2);
-  display: flex; align-items: baseline; gap: 8px; margin-top: 4px;
+  display: flex; align-items: baseline; gap: 8px; margin-top: 3px;
 }
 .acc-quota-num em { font-style: normal; color: var(--ink-3); margin-left: auto; }
-
-.acc-usage { font-size: 11.5px; color: var(--ink-2); }
-.acc-meta {
-  display: flex; flex-wrap: wrap; gap: 3px 10px;
-  font-size: 11px; color: var(--ink-3);
-}
-.acc-meta .is-warn { color: var(--amber); }
-.acc-meta .is-bad { color: var(--vermilion); }
-
-/* 备注不单独占行：跟在健康信息后面，省略号截断，点一下就地改 */
-.acc-note {
-  max-width: 100%; min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  cursor: pointer; border-bottom: 1px dashed var(--rule);
-  color: var(--ink-3);
-}
-.acc-note:hover { color: var(--ink-2); border-bottom-color: var(--ink-3); }
-.acc-note.is-editing {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  border-bottom: 0; cursor: default; overflow: visible; white-space: normal;
-  width: 100%;
-}
-.acc-note-input { flex: 1 1 160px; min-width: 0; height: 26px; font-size: 11.5px; }
-
-.acc-acts { grid-area: acts; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; align-self: center; }
-.acc-acts .btn { width: 100%; }
-
-/* 折叠态：一行放完，约 60px；正常号默认长这样 */
-.acc-item.is-compact {
-  align-items: center;
-  gap: 7px 22px;
-  padding: 9px 2px;
-  cursor: pointer;
-}
-.acc-item.is-compact:hover { background: rgba(0, 0, 0, 0.018); }
-.acc-item.is-compact .acc-idline { gap: 7px; }
-.acc-item.is-compact .acc-id { font-size: 12.5px; }
-.acc-item.is-compact .acc-quota { margin-top: 0; }
-.acc-item.is-compact .acc-bar { height: 4px; }
-.acc-item.is-compact .acc-quota-num { font-size: 10.5px; margin-top: 3px; }
-.acc-item.is-compact .acc-usage {
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.acc-item.is-compact .acc-acts { grid-template-columns: minmax(0, 1fr); }
-.acc-item.is-compact .acc-acts .btn { font-size: 14px; line-height: 1; padding: 5px 0; }
+/* 右侧按钮组跨两行、纵向居中；额度条与「有效期 N 天」同属左列，右端天然对齐 */
+.acc-acts { grid-area: acts; align-self: center; justify-self: end; }
 
 /* 一键探测的结果气泡：列表上方居中弹一下，2 秒后自己收掉（不走右下角吐司） */
 /* 探测结果气泡：固定浮层，不占排版位置（否则弹出/消失时列表会跳） */
@@ -1337,65 +1302,47 @@ button, input, select, textarea { font: inherit; color: inherit; }
   }
 }
 
-/* 行内「⋯」菜单：fixed 定位，贴按钮右上，超出屏幕自动上翻 */
-.acc-menu {
-  position: fixed; z-index: 80; width: 104px;
-  background: var(--paper-raised); border: 1px solid var(--rule);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.14);
-  display: flex; flex-direction: column; padding: 4px;
-}
-.acc-menu button {
-  border: 0; background: transparent; text-align: left;
-  padding: 7px 9px; font-family: inherit; font-size: 11.5px;
-  color: var(--ink-2); cursor: pointer;
-}
-.acc-menu button:hover { background: var(--paper-sunken); color: var(--ink); }
-.acc-menu button.is-danger { color: var(--vermilion); }
-
 @media (max-width: 720px) {
-  /* 窄屏：一列竖排，操作按钮沉到底部一行 4 格 */
+  /* 窄屏：回到单列，按钮组落到底部右对齐，身份行独占整行 */
   .acc-item {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "idbox" "quota" "body" "acts";
-    gap: 7px;
-    padding: 14px 14px 13px;
+    grid-template-areas:
+      "idbox"
+      "quota"
+      "acts";
+    padding: 10px 13px 9px;
   }
-  .acc-body { flex-direction: column; align-items: flex-start; gap: 4px; }
-  .acc-acts { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 2px; }
-}
-@media (max-width: 400px) {
-  /* 极窄：仍是一行四个，只把字和间距收紧（2×2 会多占一整行） */
-  .acc-acts { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-  .acc-acts .btn { font-size: 11px; padding: 7px 0; }
+  .acc-item { position: relative; }
+  /* 「使用中」落到卡片左下角，与右下按钮组同一行 */
+  .acc-cur { position: absolute; left: 13px; bottom: 12px; }
+  .acc-acts { margin: 8px 0 0; justify-self: end; align-self: end; gap: 8px; }
+  .acc-acts .btn { padding: 3px 9px; }
+  .acc-idline { gap: 6px; }
+  .acc-oid { min-width: 0; max-width: 96px; }
+  .acc-q36 { min-width: 0; max-width: 132px; overflow: hidden; text-overflow: ellipsis; }
+  .acc-quota { display: block; }
+  .acc-bar { width: 100%; }
+  .acc-quota-num { margin-top: 4px; white-space: nowrap; gap: 6px; font-size: 10.5px; }
+  .acc-quota-num em { margin-left: auto; }
 }
 
-@media (max-width: 720px) {
-  /* 折叠行在窄屏：名字一行（右侧 ⋯），额度条一行，今日用量一行；不换行不折字 */
-  .acc-item.is-compact {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "idbox acts" "quota quota" "body body";
-    gap: 5px 8px;
-    padding: 11px 2px 10px;
-  }
-  .acc-item.is-compact .acc-idline { flex-wrap: nowrap; gap: 6px; }
-  .acc-item.is-compact .acc-oid {
-    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .acc-item.is-compact .acc-weight { margin-left: 0; flex: 0 0 auto; }
-  /* 额度条独占一行，数字放它下面（同展开态），别并排挤成半截 */
-  .acc-item.is-compact .acc-quota { margin-top: 0; display: block; }
-  .acc-item.is-compact .acc-bar { width: 100%; }
-  .acc-item.is-compact .acc-quota-num {
-    margin-top: 4px; display: flex; white-space: nowrap; gap: 6px; font-size: 10.5px;
-  }
-  .acc-item.is-compact .acc-quota-num em { margin-left: auto; }
-  .acc-item.is-compact .acc-usage {
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px;
-  }
-  .acc-item.is-compact .acc-acts {
-    grid-template-columns: minmax(0, 1fr); width: auto; justify-self: end; align-self: start;
-  }
-  .acc-item.is-compact .acc-acts .btn { padding: 3px 12px; font-size: 14px; line-height: 1.1; }
+/* 账号详情弹窗：键值两列，指纹与凭证用等宽 */
+.acc-detail { display: flex; flex-direction: column; gap: 14px; }
+.acc-dl {
+  display: grid; grid-template-columns: 84px minmax(0, 1fr);
+  gap: 9px 14px; margin: 0; font-size: 12px; line-height: 1.5;
+}
+.acc-dl dt { color: var(--ink-3); }
+.acc-dl dd { margin: 0; color: var(--ink); word-break: break-word; }
+.acc-dl dd.is-mono { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.02em; }
+.acc-detail-note {
+  display: flex; gap: 10px; padding-top: 11px;
+  border-top: 1px solid var(--rule); font-size: 12px; line-height: 1.55;
+}
+.acc-detail-note-label { color: var(--ink-3); flex: 0 0 auto; }
+.acc-detail-note-text { color: var(--ink-2); word-break: break-word; }
+@media (max-width: 560px) {
+  .acc-dl { grid-template-columns: 72px minmax(0, 1fr); gap: 8px 10px; }
 }
 
 /* ---------- 30. 卡片化统计板（2026-11-27，仅用量页试点） ---------- */
@@ -1662,19 +1609,13 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .card-wide .tbl td.cell-strong.nowrap { max-width: 116px; overflow: hidden; text-overflow: ellipsis; }
 }
 
-/* 手动选号：当前在岗号的标记 */
+/* 手动选号：当前在岗号 —— 左侧一道青绿细线 + 行内实心小标签 */
+.acc-item.is-current { box-shadow: inset 3px 0 0 var(--teal), var(--card-shadow); }
 .acc-cur {
-  display: inline-block;
-  padding: 0 5px;
-  border-radius: 3px;
-  font-size: 10px;
-  line-height: 15px;
-  letter-spacing: .02em;
-  color: #fff;
-  background: var(--teal);
-  white-space: nowrap;
+  display: inline-block; padding: 0 5px; border-radius: 3px;
+  font-size: 10px; line-height: 15px; letter-spacing: .02em;
+  color: #fff; background: var(--teal); white-space: nowrap;
 }
-.acc-item .acc-acts .btn[disabled] { opacity: .55; cursor: default; }
 
 /* 手动选号按钮排布：窄屏「切到此号」独占一行，其余 3 个（续期/禁用/删除）平铺 */
 @media (max-width:560px) {
@@ -1713,9 +1654,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .tbl.is-keys .only-mobile { display: inline; }
   .tbl.is-keys td:nth-child(5), .tbl.is-keys td:nth-child(6) { display: none; }
   .tbl.is-keys .key-mask + .btn { margin-left: 6px; }
-  .acc-item .acc-acts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .acc-item .acc-acts .btn[data-act="use"] { grid-column: 1 / -1; }
-  .acc-item.is-compact .acc-acts .btn[data-act="use"] { grid-column: auto; }
 }
 
 /* ---------------- 图片页 ---------------- */

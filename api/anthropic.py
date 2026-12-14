@@ -309,11 +309,6 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
         return "event: %s\ndata: %s\n\n" % (event, json.dumps(data, ensure_ascii=False))
 
     mid = "msg_" + uuid.uuid4().hex[:20]
-    yield ev("message_start", {"type": "message_start", "message": {
-        "id": mid, "type": "message", "role": "assistant", "model": name, "content": [],
-        "stop_reason": None, "stop_sequence": None,
-        "usage": {"input_tokens": input_tokens, "output_tokens": 0}}})
-
     text_open = False
     # 客户端要了 extended thinking 就把 index 0 留给 thinking 块，正文往后挪一格；
     # 没要就保持原样（thinking 内容照样丢弃，免得客户端认不出块类型报错）
@@ -326,17 +321,26 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
     usage = {}
     chars = 0
     t0 = t0 or time.time()
-    finished = False
+    stream_status = 0
+    upstream_done = False
     live_key = "msg-" + uuid.uuid4().hex[:16]
     first_ms = None          # 首 token 时间（ms，从 t0 起算）
     live.begin(live_key, name, acc["id"])
 
     try:
+        yield ev("message_start", {"type": "message_start", "message": {
+            "id": mid, "type": "message", "role": "assistant", "model": name, "content": [],
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": 0}}})
         for kind, data in chat_cap.iter_sse(resp):
-            if kind in ("ping", "other", "timeout", "error"):
-                continue
             if kind == "done":
+                upstream_done = True
                 break
+            if kind in ("timeout", "error"):
+                stream_status = 502
+                break
+            if kind in ("ping", "other"):
+                continue
             try:
                 obj = json.loads(data)
             except Exception:
@@ -408,6 +412,14 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
                             "type": "content_block_delta", "index": st["block"],
                             "delta": {"type": "input_json_delta", "partial_json": fn["arguments"]}})
 
+        if not upstream_done:
+            if stream_status == 0:  # EOF without [DONE] is an incomplete response.
+                stream_status = 502
+            try:
+                ctx["pool"].on_server_error(acc["id"])
+            except Exception:
+                pass
+            return
         if think_open:
             yield ev("content_block_stop", {"type": "content_block_stop", "index": THINK_INDEX})
             think_open = False
@@ -428,6 +440,7 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
 
         if tool_state and stop_reason in (None, "end_turn"):
             stop_reason = "tool_use"
+        stream_status = 200
         ctx["pool"].on_success(acc["id"])
         d_usage = {"output_tokens": int(usage.get("completion_tokens") or 0)}
         d_cached = O._cache_tokens(usage)
@@ -440,7 +453,6 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
                                    "delta": {"stop_reason": stop_reason or "end_turn", "stop_sequence": None},
                                    "usage": d_usage})
         yield ev("message_stop", {"type": "message_stop"})
-        finished = True
     finally:
         try:
             dec = max(0, int((time.time() - t0) * 1000) - first_ms) if first_ms is not None else None
@@ -451,7 +463,7 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
             O._record(ctx, "", name, slot, acc,
                       {"completion_tokens": chars // 2, "total_tokens": chars // 2,
                        "prompt_tokens_details": {"cache_read_tokens": O._cache_tokens(usage)}},
-                      time.time() - t0, True, 200 if finished else 0,
+                      time.time() - t0, True, stream_status,
                       actual_model=(resp.headers.get("Marvis-Actual-Model") or "") if resp else "",
                       ttft_ms=first_ms or 0)
         except Exception:

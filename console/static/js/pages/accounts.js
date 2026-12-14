@@ -8,29 +8,19 @@
 import {
   api, h, esc, fmtInt, fmtAgo, fmtTime, fmtPct, fmtTok, fmtPts,
   ledTag, toast, toastError, copyBox, countUp, accSeqMap, seqNo,
+  openModal, closeModal,
 } from '../core.js';
 
 const STATE_KIND = { active: 'ok', disabled: 'warn', expired: 'bad' };
 // 接口给的是原始英文状态词，界面上要说人话
 const STATE_LABEL = { active: '正常', disabled: '已停用', expired: '已失效' };
 
-const MODE_KEY = 'acc-expand-mode';   // auto | all | none
-/* 号少时不值得折叠：一屏放得下就全展开，省一次点击 */
-const AUTO_EXPAND_MAX = 6;
-let totalCount = 0;
 
 /* 有问题的号排前面：失效 → 停用 → 正常；同组按 id */
 function rank(a) {
   if (a.status === 'expired') return 0;
   if (a.status === 'disabled') return 1;
   return 2;
-}
-
-/* 需要人看一眼的号：这些默认展开，正常号默认折叠 */
-function isProblem(a) {
-  if (a.status !== 'active') return true;
-  if (a.days_left !== null && a.days_left < 3) return true;
-  return false;
 }
 
 /* 额度条：没拿到上游数据时先占位，别显示 0 骗人 */
@@ -54,71 +44,183 @@ function usageHtml(t) {
   return `今日 ${esc(fmtInt(t.requests))} 次 · 输入 ${esc(fmtTok(t.prompt))} · 输出 ${esc(fmtTok(t.completion))} · 消耗 ${esc(fmtPts(t.spend))}`;
 }
 
-/* 折叠态那一行只留一句话：次数 + 消耗，够判断“这号今天忙不忙” */
-function compactUsageHtml(t) {
-  if (!t) return '今日用量读取中…';
-  if (!t.requests) return '今日还没有请求';
-  return `今日 ${esc(fmtInt(t.requests))} 次 · 消耗 ${esc(fmtPts(t.spend))}`;
-}
-
-function metaHtml(a) {
-  const days = a.days_left;
-  const expText = days === null ? '余期未知' : days < 0 ? `已过期 ${Math.abs(days)} 天` : `余期 ${days.toFixed(0)} 天`;
-  const expCls = days !== null && days < 0 ? ' is-bad' : days !== null && days < 4 ? ' is-warn' : '';
-  return `<div class="acc-meta">
-      <span title="${esc(fmtTime(a.last_used))}">上次 ${esc(fmtAgo(a.last_used))}</span>
-      <span>在途 ${esc(a.inflight)}</span>
-      <span class="${expCls.trim()}">${esc(expText)}</span>
-      <span class="acc-note" data-slot="note" title="点击编辑备注" role="button" tabindex="0">备注 ${esc(a.note || '—')}</span>
-    </div>`;
-}
-
-function rowHtml(a, open, seq) {
+/* 卡片只放这几样：是谁、额度用掉多少、还剩多久、启停。
+   今日用量、上次使用、在途、完整指纹、凭证、备注都收进点开的详情弹窗。 */
+function rowHtml(a, seq) {
   const kind = STATE_KIND[a.status] || 'idle';
   const stateText = a.status === 'active' ? '正常' : (STATE_LABEL[a.status] || a.status);
   const tag = ledTag(stateText, kind);
   const bad = a.status === 'expired' ? ' is-bad' : '';
-
-  const idbox = `<div class="acc-idbox">
+  const q36 = String(a.qimei36 || '').toLowerCase();
+  const q36Short = q36 ? q36.slice(0, 8) + '…' + q36.slice(-4) : '全局';
+  const days = a.days_left;
+  const expText = days === null || days === undefined
+    ? '有效期未知'
+    : days < 0 ? `有效期已过 ${Math.abs(days).toFixed(0)} 天` : `有效期 ${days.toFixed(0)} 天`;
+  const expCls = (days !== null && days !== undefined && days < 0) ? ' is-bad'
+    : (days !== null && days !== undefined && days < 4) ? ' is-warn' : '';
+  const cur = a.current ? ' is-current' : '';
+  return `<article class="acc-item${bad}${cur}" data-id="${a.id}" role="button" tabindex="0" title="点击查看详情">
       <div class="acc-idline">
-        <span class="acc-id" title="数据库 id ${esc(a.id)}">${esc(seqNo(seq, a.id, '#' + a.id))}</span>
+        <span class="acc-id">${esc(seqNo(seq, a.id, '#' + a.id))}</span>
         <span class="acc-oid" title="OpenID 前 6 位（脱敏）">${esc(a.openid || a.tail || '')}</span>
-        ${a.current ? '<span class="acc-cur">使用中</span>' : ''}
+        <span class="acc-q36${q36 ? '' : ' is-global'}" title="${esc(q36 || '未单独设置，沿用全局 marvis_qimei36')}">指纹 <span class="acc-q36-val">${esc(q36Short)}</span></span>
         ${tag}
+        ${a.current ? '<span class="acc-cur">使用中</span>' : ''}
+        <span class="acc-exp${expCls}">${esc(expText)}</span>
       </div>
-    </div>`;
-  /* 额度条独占一行、横贯整行（2026-11-29 用户要求「把进度条调长，字放条的下边」）：
-     数字跟在条下面，左端是「已用 / 总额度」，右端是百分比。 */
-  const quota = `<div class="acc-quota" data-slot="quota">${quotaHtml(a.wallet)}</div>`;
-
-  if (!open) {
-    return `<article class="acc-item is-compact${bad}" data-id="${a.id}" title="点击展开">
-      ${idbox}
-      ${quota}
-      <div class="acc-body">
-        <div class="acc-usage" data-slot="usage">${compactUsageHtml(a.today)}</div>
-        ${metaHtml(a)}
+      <div class="acc-quota" data-slot="quota">${quotaHtml(a.wallet)}</div>
+      <div class="acc-acts">
+        <button class="btn btn-xs btn-ghost" data-act="toggle" type="button">${a.status === 'active' ? '停用' : '启用'}</button>
+        <button class="btn btn-xs btn-ghost" data-act="switch" type="button"${a.current ? ' disabled' : ''}>切到此号</button>
+        <button class="btn btn-xs btn-ghost acc-more" data-act="detail" type="button" title="账号详情" aria-label="账号详情">⋯</button>
       </div>
-      <div class="acc-acts"><button class="btn btn-xs btn-ghost" data-act="more" type="button" title="更多操作">⋯</button></div>
     </article>`;
-  }
+}
 
-  return `<article class="acc-item${bad}" data-id="${a.id}">
-    ${idbox}
-    ${quota}
-    <div class="acc-body">
-      <div class="acc-usage" data-slot="usage">${usageHtml(a.today)}</div>
-      ${metaHtml(a)}
-    </div>
-    <div class="acc-acts">
-      ${a.current
-        ? '<button class="btn btn-xs btn-ghost" data-act="use" type="button" disabled>使用中</button>'
-        : `<button class="btn btn-xs btn-primary" data-act="use" type="button"${a.status === 'active' ? '' : ' disabled'}>切到此号</button>`}
-      <button class="btn btn-xs btn-ghost" data-act="refresh" type="button">续期</button>
-      <button class="btn btn-xs btn-ghost" data-act="toggle" type="button">${a.status === 'active' ? '禁用' : '启用'}</button>
-      <button class="btn btn-xs btn-danger" data-act="delete" type="button">删除</button>
-    </div>
-  </article>`;
+/* 详情弹窗：卡片上省掉的那些信息，全在这里一次看全 */
+function detailBody(a) {
+  const t = a.today || {};
+  const w = a.wallet || {};
+  const q36 = String(a.qimei36 || '').toLowerCase();
+  const days = a.days_left;
+  const expText = days === null ? '未知' : days < 0 ? `已过期 ${Math.abs(days)} 天` : `${days.toFixed(0)} 天`;
+  const walletText = (w.ok && w.used !== null && w.used !== undefined)
+    ? `${fmtPts(w.used)} / ${fmtPts(w.total)}（${fmtPct(w.percent)}）`
+    : (w.used === undefined ? '读取中…' : '读取失败 · 上游没给数');
+  const todayText = t.requests
+    ? `${fmtInt(t.requests)} 次 · 输入 ${fmtTok(t.prompt)} · 输出 ${fmtTok(t.completion)} · 消耗 ${fmtPts(t.spend)}`
+    : (t.requests === undefined ? '读取中…' : '今日还没有请求');
+  const items = [
+    ['状态', (STATE_LABEL[a.status] || a.status) + (a.current ? ' · 当前在岗' : '')],
+    ['今日用量', todayText],
+    ['池内额度', walletText],
+    ['上次使用', a.last_used ? `${fmtTime(a.last_used)}（${fmtAgo(a.last_used)}）` : '从未使用'],
+    ['在途请求', String(a.inflight === undefined ? 0 : a.inflight)],
+    ['剩余有效期', expText + (a.expiry_warn ? ` · ${a.expiry_warn}` : '')],
+    ['成功 / 失败', `${fmtInt(a.ok_count)} / ${fmtInt(a.fail_count)}`],
+    ['设备指纹', q36 || '未单独设置，沿用全局'],
+    ['凭证', `token ${fmtInt(a.token_len)} 字符 · ${a.has_refresh ? '有 refresh' : '无 refresh'}`],
+  ];
+  return h(`<div class="acc-detail">
+      <dl class="acc-dl">${items.map(([k, v]) => `<dt>${esc(k)}</dt><dd${k === '设备指纹' ? ' class="is-mono"' : ''}>${esc(v)}</dd>`).join('')}</dl>
+      <div class="acc-detail-note">
+        <span class="acc-detail-note-label">备注</span>
+        <span class="acc-detail-note-text">${esc(a.note || '—')}</span>
+      </div>
+    </div>`);
+}
+
+let rowsCacheRef = () => [];
+let reloadRef = () => {};
+let detailOpen = null;   // 当前详情弹窗对应的账号 id
+
+/* 详情里的「今日用量 / 上游额度」要二次请求才有，数据晚到时把已打开的弹窗重画一遍 */
+function refreshOpenDetail() {
+  if (!detailOpen) return;
+  const root = document.getElementById('modal-root');
+  if (!root || root.hidden) { detailOpen = null; return; }
+  const a = rowsCacheRef().find((x) => String(x.id) === String(detailOpen));
+  if (!a) return;
+  const bodyEl = document.getElementById('modal-body');
+  if (!bodyEl) return;
+  bodyEl.innerHTML = '';
+  bodyEl.appendChild(detailBody(a));
+}
+
+function openDetail(id) {
+  const a = rowsCacheRef().find((x) => String(x.id) === String(id));
+  if (!a) return;
+  detailOpen = String(a.id);
+  const seq = accSeqMap(rowsCacheRef());
+  const title = `${seqNo(seq, a.id, '#' + a.id)} 账号详情`;
+  const body = detailBody(a);
+  const fail = (e, btn) => { toastError(e); if (btn) btn.disabled = false; };
+  const actions = [
+    {
+      label: a.current ? '使用中' : '切到此号',
+      kind: a.current ? 'btn-ghost' : 'btn-primary',
+      onClick: async (btn) => {
+        if (a.current) return;
+        btn.disabled = true;
+        try { await api.post(`/admin/accounts/${a.id}/use`, {}); toast(`已切到 #${a.id}`, 'good'); closeModal(); await reloadRef(); }
+        catch (e) { fail(e, btn); }
+      },
+    },
+    {
+      label: '续期',
+      onClick: async (btn) => {
+        btn.disabled = true;
+        try { await api.post(`/admin/accounts/${a.id}/refresh`, {}); toast(`#${a.id} 已续期`, 'good'); closeModal(); await reloadRef(); }
+        catch (e) { fail(e, btn); }
+      },
+    },
+    {
+      label: '启用',
+      onClick: async (btn) => {
+        btn.disabled = true;
+        try {
+          await api.post(`/admin/accounts/${a.id}/enable`);
+          toast(`#${a.id} 已启用`, 'good');
+          closeModal(); await reloadRef();
+        } catch (e) { fail(e, btn); }
+      },
+    },
+    {
+      label: '停用',
+      onClick: async (btn) => {
+        btn.disabled = true;
+        try {
+          await api.post(`/admin/accounts/${a.id}/disable`);
+          toast(`#${a.id} 已停用`, 'good');
+          closeModal(); await reloadRef();
+        } catch (e) { fail(e, btn); }
+      },
+    },
+    { label: '改备注', onClick: () => editNote(a) },
+    {
+      label: '删除', kind: 'btn-danger',
+      onClick: async (btn) => {
+        if (!window.confirm(`确定删除 #${a.id}？这个号会连同凭证一起移除，撤不回来。`)) return;
+        btn.disabled = true;
+        try { await api.post(`/admin/accounts/${a.id}/delete`); toast(`已删除 #${a.id}`, 'good'); closeModal(); await reloadRef(); }
+        catch (e) { fail(e, btn); }
+      },
+    },
+  ];
+  openModal({ title, body, actions });
+}
+
+function editNote(a) {
+  detailOpen = null;
+  const body = h(`<div class="stack" style="gap:10px">
+      <div class="field">
+        <label class="field-label" for="acc-note-in">备注</label>
+        <input class="input" id="acc-note-in" type="text" maxlength="200"
+               placeholder="这个号用在哪、怎么来的…" value="${esc(a.note || '')}">
+      </div>
+    </div>`);
+  const input = body.querySelector('#acc-note-in');
+  openModal({
+    title: `#${a.id} 备注`,
+    body,
+    actions: [
+      {
+        label: '保存', kind: 'btn-primary',
+        onClick: async (btn) => {
+          btn.disabled = true;
+          try {
+            await api.post(`/admin/accounts/${a.id}/note`, { note: input.value.trim() });
+            toast(`#${a.id} 备注已保存`, 'good');
+            closeModal();
+            await reloadRef();
+          } catch (e) { toastError(e); btn.disabled = false; }
+        },
+      },
+      { label: '取消', onClick: () => closeModal() },
+    ],
+  });
+  setTimeout(() => { input.focus(); input.select(); }, 60);
 }
 
 export default {
@@ -126,19 +228,6 @@ export default {
 
   async render() {
     const root = h(`<div class="stack"></div>`);
-
-    /* ---------------- 折叠状态 ---------------- */
-    let mode = 'auto';
-    try { mode = localStorage.getItem(MODE_KEY) || 'auto'; } catch (e) { /* 隐私模式 */ }
-    const overrides = new Map();   // 单行的临时展开/收起，优先于 mode
-
-    function isOpen(a) {
-      if (overrides.has(a.id)) return overrides.get(a.id);
-      if (mode === 'all') return true;
-      if (mode === 'none') return false;
-      if (totalCount <= AUTO_EXPAND_MAX) return true;
-      return isProblem(a);
-    }
 
     /* ---------------- 读数带 ---------------- */
     const strip = h(`<div class="strip">
@@ -262,14 +351,6 @@ export default {
       }
     });
 
-    const toggleAllBtn = h(`<button class="btn btn-xs btn-ghost" id="toggle-all" type="button">全部展开</button>`);
-    toggleAllBtn.addEventListener('click', () => {
-      mode = mode === 'all' ? 'none' : 'all';
-      overrides.clear();
-      try { localStorage.setItem(MODE_KEY, mode); } catch (e) { /* 忽略 */ }
-      paint(rowsCache);
-    });
-
     /* ---------------- 列表 ---------------- */
     const cardsWrap = h(`<div class="acc-list"></div>`);
     const detailMap = new Map();
@@ -301,13 +382,10 @@ export default {
       notes[2].textContent = (c.expired || 0) > 0 ? '需重新授权才能恢复' : '没有失效的号';
       if (expiring.length) notes[3].textContent = `${expiring.length} 个号即将到期`;
 
-      totalCount = rows.length;
       const sorted = rows.slice().sort((x, y) => rank(x) - rank(y) || x.id - y.id);
       const seq = accSeqMap(rows);
-      cardsWrap.innerHTML = sorted.map((a) => rowHtml(view(a), isOpen(a), seq)).join('');
-
-      const collapsed = sorted.filter((a) => !isOpen(a)).length;
-      toggleAllBtn.textContent = collapsed > 0 ? `全部展开（${sorted.length - collapsed}/${sorted.length}）` : '全部收起';
+      cardsWrap.innerHTML = sorted.map((a) => rowHtml(view(a), seq)).join('');
+      refreshOpenDetail();
     }
 
     async function reload() {
@@ -347,141 +425,43 @@ export default {
       });
     }
 
-    /* ---------------- 行操作 ---------------- */
-    let menuEl = null;
+    /* ---------------- 行交互：点开详情 ---------------- */
+    rowsCacheRef = () => rowsCache.map((a) => view(a));
+    reloadRef = reload;
 
-    function closeMenu() {
-      if (menuEl) {
-        if (menuEl._off) document.removeEventListener('click', menuEl._off);
-        menuEl.remove();
-        menuEl = null;
-      }
-    }
-
-    function openMenu(btn, id) {
-      closeMenu();
-      const a = rowsCache.find((x) => String(x.id) === String(id));
-      if (!a) return;
-      const m = h(`<div class="acc-menu">
-        ${a.current ? '' : `<button type="button" data-m="use"${a.status === 'active' ? '' : ' disabled'}>切到此号</button>`}
-        <button type="button" data-m="refresh">续期</button>
-        <button type="button" data-m="toggle">${a.status === 'active' ? '禁用' : '启用'}</button>
-        <button type="button" data-m="delete" class="is-danger">删除</button>
-      </div>`);
-      document.body.appendChild(m);
-      const r = btn.getBoundingClientRect();
-      const w = 104;
-      m.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w))}px`;
-      m.style.top = `${r.bottom + 4}px`;
-      const hgt = m.offsetHeight;
-      if (r.bottom + 4 + hgt > window.innerHeight - 8) {
-        m.style.top = `${Math.max(8, r.top - hgt - 4)}px`;
-      }
-      menuEl = m;
-
-      m.addEventListener('click', (ev) => {
-        const b = ev.target.closest('button[data-m]');
-        if (!b) return;
-        ev.stopPropagation();
-        const act = b.dataset.m;
-        closeMenu();
-        runAction(id, act);
-      });
-
-      setTimeout(() => {
-        const off = (ev) => {
-          if (m.contains(ev.target)) return;
-          closeMenu();
-        };
-        document.addEventListener('click', off);
-        m._off = off;
-      }, 0);
-    }
-
-    async function runAction(id, act) {
-      try {
-        if (act === 'delete') {
-          if (!window.confirm(`确定删除 #${id}？这个号会连同凭证一起移除，撤不回来。`)) return;
-          await api.post(`/admin/accounts/${id}/delete`);
-          toast(`已删除 #${id}`, 'good');
-        } else if (act === 'toggle') {
-          const a = rowsCache.find((x) => String(x.id) === String(id));
-          const isActive = a ? a.status === 'active' : true;
-          await api.post(`/admin/accounts/${id}/${isActive ? 'disable' : 'enable'}`);
-          toast(`#${id} 已${isActive ? '禁用' : '启用'}`, 'good');
-        } else if (act === 'use') {
-          const r = await api.post(`/admin/accounts/${id}/use`, {});
-          toast(`已切到 #${id}${r && r.active_id ? '' : ''}`, 'good');
-        } else if (act === 'refresh') {
-          await api.post(`/admin/accounts/${id}/refresh`, {});
-          toast(`#${id} 已续期`, 'good');
-        }
-        await reload();
-      } catch (err) {
-        toastError(err);
-      }
-    }
-
-    /* 事件委托：备注编辑 → 按钮 → 展开/收起 */
-    cardsWrap.addEventListener('click', (e) => {
-      const noteEl = e.target.closest('[data-slot="note"]');
-      if (noteEl && !noteEl.classList.contains('is-editing')) {
-        const card = noteEl.closest('.acc-item');
-        openNoteEditor(card, card.dataset.id);
-        return;
-      }
-
+    /* 卡片上的行内动作：启用 / 停用 / 切到此号 / ⋯（详情） */
+    cardsWrap.addEventListener('click', async (e) => {
       const btn = e.target.closest('button[data-act]');
-      if (btn) {
+      if (btn && !btn.disabled) {
         const card = btn.closest('.acc-item');
         const id = card.dataset.id;
         const act = btn.dataset.act;
-        if (act === 'more') { openMenu(btn, id); return; }
+        if (act === 'detail') { openDetail(id); return; }
         btn.disabled = true;
-        runAction(id, act).finally(() => { btn.disabled = false; });
+        try {
+          if (act === 'toggle') {
+            const a = rowsCacheRef().find((x) => String(x.id) === String(id));
+            const wasActive = a ? a.status === 'active' : true;
+            await api.post(`/admin/accounts/${id}/${wasActive ? 'disable' : 'enable'}`);
+            toast(`#${id} 已${wasActive ? '停用' : '启用'}`, 'good');
+          } else if (act === 'switch') {
+            await api.post(`/admin/accounts/${id}/use`, {});
+            toast(`已切到 #${id}`, 'good');
+          }
+          await reloadRef();
+        } catch (err) { toastError(err); btn.disabled = false; }
         return;
       }
-
       const card = e.target.closest('.acc-item');
-      if (card) {
-        const a = rowsCache.find((x) => String(x.id) === String(card.dataset.id));
-        if (a) {
-          overrides.set(a.id, !isOpen(a));
-          paint(rowsCache);
-        }
-      }
+      if (card) openDetail(card.dataset.id);
     });
-
-    /* 备注就地编辑：点「备注 …」把这一处换成输入框，回车/保存提交 */
-    function openNoteEditor(card, id) {
-      const slot = card.querySelector('[data-slot="note"]');
-      if (!slot) return;
-      const cur = (slot.textContent || '').replace(/^备注\s*/, '');
-      slot.classList.add('is-editing');
-      slot.innerHTML = `
-        <input class="input acc-note-input" type="text" maxlength="200" value="${esc(cur === '—' ? '' : cur)}"
-               placeholder="这个号用在哪、怎么来的…">
-        <button class="btn btn-xs btn-primary" data-act="note-save" type="button">保存</button>
-        <button class="btn btn-xs btn-ghost" data-act="note-cancel" type="button">取消</button>`;
-      const input = slot.querySelector('input');
-      input.focus();
-      input.select();
-
-      const save = async () => {
-        const note = input.value.trim();
-        try {
-          await api.post(`/admin/accounts/${id}/note`, { note });
-          toast(`#${id} 备注已保存`, 'good');
-          await reload();
-        } catch (err) { toastError(err); }
-      };
-      slot.querySelector('[data-act="note-save"]').addEventListener('click', save);
-      slot.querySelector('[data-act="note-cancel"]').addEventListener('click', () => reload());
-      input.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') { ev.preventDefault(); save(); }
-        if (ev.key === 'Escape') reload();
-      });
-    }
+    cardsWrap.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = e.target.closest('.acc-item');
+      if (!card) return;
+      e.preventDefault();
+      openDetail(card.dataset.id);
+    });
 
     /* ---------------- 加号交互 ---------------- */
     const typeSel = addPanel.querySelector('#login-type');
@@ -541,9 +521,8 @@ export default {
     /* ---------------- 组装 ---------------- */
     const head = h(`<div class="shead">
       <span class="shead-label">账号池</span><span class="shead-rule"></span>
-      <span class="shead-meta">号少时全部展开 · 号多时只展开有问题的 · 点行切换</span>
+      <span class="shead-meta">点任意一行看详情、改备注、切号</span>
     </div>`);
-    head.appendChild(toggleAllBtn);
     head.appendChild(probeAllBtn);
     head.appendChild(addBtn);
 
@@ -555,6 +534,6 @@ export default {
 
     await reload();
 
-    return { node: root, cleanup: closeMenu };
+    return { node: root };
   },
 };

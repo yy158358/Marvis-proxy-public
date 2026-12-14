@@ -554,7 +554,8 @@ def account_action(ctx, account_id, action, body=None):
     if action == "probe":
         return {"ok": True, "probe": chat_cap.probe(
             {"openid": row["openid"], "access_token": row["access_token"],
-             "guid": row["guid"], "login_type": row["login_type"]}, config)}
+             "guid": row["guid"], "login_type": row["login_type"],
+             "qimei36": row["qimei36"]}, config)}
     if action == "refresh":
         from api.openai import ensure_token
         new_row = ensure_token({"pool": pool, "store": ctx["store"], "config": config}, row)

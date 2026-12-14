@@ -144,6 +144,10 @@ def setup_logging():
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+    # run.sh 在 stdout/stderr 后面接了 tools/logfilter.py（滤原生垫片噪音 + 运行期滚动），
+    # 这时文件由过滤器独占，这里再开一份就会每行写两遍。
+    if (os.environ.get("MARVIS_LOG_EXTERNAL") or "").strip() == "1":
+        return LOG_PATH
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         try:
