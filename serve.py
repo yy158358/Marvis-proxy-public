@@ -349,12 +349,53 @@ def _models_template_hash(obj):
     return hashlib.sha1("\n".join(_models_names(obj)).encode("utf-8")).hexdigest()[:16]
 
 
-def _merge_template(cur, tpl, skip=None):
+def _template_renames(cur, tpl, known):
+    """找出模板里「改了名」的条目，返回 ``[(旧名, 新名)]``。
+
+    只处理我们发出去的条目，判定条件全部满足才动：
+
+    ① 旧名在上次模板里出现过（``_known``）——说明它是模板带来的，不是用户自建；
+    ② 旧名不在新模板里；
+    ③ 新模板里有一条同槽位的条目，且能把两边对上：新条目把我们旧名写进了
+       ``alts``，或旧名写在它的 ``alts`` 里，或二者的 ``alts`` 有交集。
+
+    只靠「同槽位」不够——用户完全可能给一个槽位配多个别名，那种情况不能删。
+    """
+    tpl_aliases = [a for a in (tpl.get("aliases") or []) if isinstance(a, dict)]
+    tpl_names = {str(a.get("name") or "") for a in tpl_aliases}
+    cur_aliases = [a for a in (cur.get("aliases") or []) if isinstance(a, dict)]
+    cur_names = {str(a.get("name") or "") for a in cur_aliases}
+    known = {str(n) for n in (known or [])}
+    out = []
+    for a in cur_aliases:
+        old = str(a.get("name") or "")
+        if not old or old in tpl_names or old not in known:
+            continue
+        alts_old = {str(x) for x in (a.get("alts") or [])}
+        for t in tpl_aliases:
+            new = str(t.get("name") or "")
+            if not new or new in cur_names or t.get("slot") != a.get("slot"):
+                continue
+            alts_new = {str(x) for x in (t.get("alts") or [])}
+            if old in alts_new or new in alts_old or (alts_old & alts_new):
+                out.append((old, new))
+                break
+    return out
+
+
+def _merge_template(cur, tpl, skip=None, known=None):
     """把模板里「当前表没有、用户也没有主动删过」的条目补进去。
-    同名的用户版本一律不动。返回补入的别名列表，方便启动时打日志。"""
+    同名的用户版本一律不动；模板改过名的旧条目会被删掉（见 ``_template_renames``）。
+    返回 ``(补入的别名, 改名清单)``，方便启动时打日志。"""
     skip = skip or set()
     added = []
+    renamed = []
     have = {str(a.get("name") or "") for a in (cur.get("aliases") or []) if isinstance(a, dict)}
+    for old, new in _template_renames(cur, tpl, known):
+        cur["aliases"] = [a for a in (cur.get("aliases") or [])
+                          if str(a.get("name") or "") != old]
+        have.discard(old)
+        renamed.append((old, new))
     for a in tpl.get("aliases") or []:
         n = str(a.get("name") or "") if isinstance(a, dict) else ""
         if n and n not in have and n not in skip:
@@ -372,7 +413,7 @@ def _merge_template(cur, tpl, skip=None):
         for k, v in tpl["slot_budgets"].items():
             if k not in skip:
                 budgets.setdefault(k, v)
-    return added
+    return added, renamed
 
 
 def _ensure_models(config=None):
@@ -422,11 +463,16 @@ def _ensure_models(config=None):
             changed = True
 
     tpl_names = _models_names(tpl)
-    added = []
+    added, renamed = [], []
     if cur.get("_template") != _models_template_hash(tpl):
-        added = _merge_template(cur, tpl, skip=set(removed))
+        added, renamed = _merge_template(cur, tpl, skip=set(removed), known=known_prev)
         cur["_template"] = _models_template_hash(tpl)
         changed = True
+        for old, new in renamed:
+            # 旧名记进 `_removed`：模板以后万一又把它写回来，也不会在用户的表里复活。
+            if old not in removed:
+                removed.append(old)
+            print("models.json：模板把「%s」改名为「%s」，已删除旧条目" % (old, new))
     if list(cur.get("_known") or []) != tpl_names:
         cur["_known"] = tpl_names
         changed = True

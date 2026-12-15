@@ -297,6 +297,8 @@ def _default_checks(model):
         os.makedirs(home)
         plant(home, ".claude/settings.json", '{"model": "old"}\n')
         base = {"host": "127.0.0.1", "port": 8088}
+        # 槽位 hy3 的主名改过（hy3 -> hy4-flash），从当前表里取，别再写死。
+        vision = next(a["name"] for a in _models()["aliases"] if a.get("slot") == "hy3")
 
         def ctx(config):
             return FakeCtx(config=config, models=_models(),
@@ -323,9 +325,10 @@ def _default_checks(model):
 
             # config.json 里的 wire_model 优先
             try:
-                res = W.apply_model(ctx(dict(base, wire_model="hy3")), None,
+                res = W.apply_model(ctx(dict(base, wire_model=vision)), None,
                                     home=home, agent_ids=["claude-code"], force=True)
-                check("defaults: wire_model wins", res.get("model") == "hy3", str(res.get("model")))
+                check("defaults: wire_model wins", res.get("model") == vision,
+                      str(res.get("model")))
             except Exception as exc:
                 check("defaults: wire_model wins", False, "%s: %s" % (type(exc).__name__, exc))
 
@@ -352,6 +355,7 @@ def _dsh_catalog_checks(model):
 
     tmp = _scratch("dshcat")
     try:
+        vision = next(a["name"] for a in _models()["aliases"] if a.get("slot") == "hy3")
         home = os.path.join(tmp, "home")
         os.makedirs(home)
         plant(home, ".dsh/profiles/web/cordis.patch.yml",
@@ -408,12 +412,12 @@ def _dsh_catalog_checks(model):
         check("dsh: vision model declares image input",
               per_model.get("HY-Vision-2.0-instruct", {}).get("input") == ["text", "image"],
               str(per_model.get("HY-Vision-2.0-instruct")))
-        check("dsh: hy3 declares text and image input",
-              per_model.get("hy3", {}).get("input") == ["text", "image"],
-              str(per_model.get("hy3")))
+        check("dsh: vision slot declares text and image input",
+              per_model.get(vision, {}).get("input") == ["text", "image"],
+              str(per_model.get(vision)))
         check("dsh: non-reasoning model has no effort table",
-              per_model.get("hy3", {}).get("reasoning") is False,
-              "hy3 被写了 reasoningEfforts")
+              per_model.get(vision, {}).get("reasoning") is False,
+              "%s 被写了 reasoningEfforts" % vision)
         adapter.rollback()
         check("dsh: rollback restores original", open(path, encoding="utf-8").read().count(
             "marvis-proxy") == 0, "回滚后还留着 marvis-proxy")
