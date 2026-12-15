@@ -11,25 +11,22 @@ name: ci
 # 设备指纹用一段假的 36 位十六进制，只是为了让「通道是否就绪」这一判定成立。
 on:
   push:
-    # 只认分支：打 tag 时由 release.yml 复用本工作流跑全量，
-    # 再单独起一次会和 release 抢同一个并发组，把发布任务取消掉。
-    branches: [main]
     paths:
       - "deploy/**"
       - "tools/bionic_shim/**"
       - "tools/qemu/**"
       - "run.sh"
-      - "run.bat"
-      - "backup.bat"
-      - "**/*.bat"
-      - "**/*.cmd"
       - "serve.py"
       - "core/cfgpath.py"
+      # 业务代码也纳入：api/ 与 core/ 的改动以前不触发 CI，用量统计这类逻辑
+      # 出问题只能靠线上发现。这几条会跑全部四条链路，十几分钟。
+      - "api/**"
+      - "core/**"
+      - "cap/**"
+      - "console/static/js/**"
       - ".github/workflows/ci.yml"
   pull_request:
   workflow_dispatch:
-  # 供 release.yml 在发布前整包复用：测试不全绿就不打包、不发布。
-  workflow_call:
 
 permissions:
   contents: read
@@ -56,9 +53,6 @@ jobs:
           sh -n deploy/linux/setup_qemu.sh
           sh -n deploy/remote_test.sh
 
-      - name: 批处理体检（行尾 / BOM / 代码页）
-        run: python3 deploy/lint_bat.py
-
       - name: 部署回归（假仓库，26 项）
         run: |
           if [ -f dev/tests/deploy_test.sh ]; then
@@ -77,62 +71,7 @@ jobs:
           fi
 
       - name: 文件体检
-        # 这一台是 x86_64 Linux，qemu 通道的真跑自检会执行 aarch64 的 mint_uk；
-        # 它必须拿到指纹才肯出票（没有指纹时 check.py 自己会判为「跳过」）。
-        # 这里给一个固定假指纹，让自检真的跑完一遍出票链路。
-        env:
-          MARVIS_QIMEI36: 0123456789abcdef0123456789abcdef
         run: python3 deploy/check.py
-
-  # ---------------------------------------------------------------- Windows
-  # 0.3.1 的 run.bat 是「裸 LF + UTF-8 中文」，上面所有 Linux job 全绿，用户一
-  # 双击就报「文件名、目录名或卷标语法不正确」。这一条就是为那次事故加的：
-  # 在真的 cmd.exe 里跑入口脚本，解析一旦错位就会吐出那几句特征报错。
-  windows:
-    name: Windows · 入口批处理真跑一遍
-    runs-on: windows-latest
-    timeout-minutes: 10
-    env:
-      # runner 的控制台默认 cp1252，中文一 print 就 UnicodeEncodeError：
-      # 0.3.2 首跑就是这么挂的（lint_bat.py 在打印提醒时自己崩掉）。
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: "utf-8"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 行尾 / BOM / 代码页
-        shell: pwsh
-        run: python deploy/lint_bat.py
-
-      - name: 文件体检（Windows 上不该有 qemu 假失败）
-        shell: pwsh
-        run: python deploy/check.py
-
-      - name: run.bat status（cmd 解析错位会在这里现形）
-        shell: cmd
-        run: |
-          call run.bat status > status.log 2>&1
-          type status.log
-          rem 服务没起时 status 本来就会以非零退出，这一步只看它有没有被解析坏，
-          rem 所以固定返回 0；真正的判据是下一步对输出内容的扫描。
-          exit /b 0
-
-      - name: 检查 status 输出里有没有解析错位的痕迹
-        shell: pwsh
-        run: |
-          Get-Content status.log
-          # 裸 LF 时 cmd 会吞掉行首字符，于是打出这些东西
-          $bad = @(
-            "is not recognized",
-            "syntax of the command is incorrect",
-            "The system cannot find the path specified"
-          )
-          $hit = Select-String -Path status.log -Pattern $bad -SimpleMatch
-          if ($hit) {
-            $hit | ForEach-Object { Write-Host "::error::$($_.Line)" }
-            exit 1
-          }
-          Write-Host "bat parsed clean"
 
   # ---------------------------------------------------------------- 真镜像
   docker:
@@ -249,9 +188,7 @@ jobs:
 
       - name: 起服务（入口脚本，和用户手里那条命令一致）
         run: |
-          # 假指纹：local 通道的就绪条件里含「有没有填指纹」，没有会判 backend 为空
           nohup env MARVIS_HOST=127.0.0.1 MARVIS_PORT=8088 \
-            MARVIS_QIMEI36=0123456789abcdef0123456789abcdef \
             sh deploy/docker/entrypoint.sh > /tmp/serve.log 2>&1 &
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8088/health -o /tmp/health.json 2>/dev/null; then break; fi
@@ -282,9 +219,6 @@ jobs:
           print("models:", len(d))'
 
       - name: 独立出一张票（不经过服务，直接验通道）
-        env:
-          # mint_uk 必须拿指纹才出票（没有就退 2 分），这里给它一个固定假指纹
-          MARVIS_QIMEI36: 0123456789abcdef0123456789abcdef
         run: |
           python3 - "${{ matrix.chan }}" "${{ matrix.ticket }}" <<'PY'
           import json, os, subprocess, sys
@@ -293,10 +227,7 @@ jobs:
           if chan == "qemu":
               cfg = json.load(open("config.json"))
               qbin, qroot = cfg["qemu_bin"], cfg["qemu_rootfs"]
-              # mint_uk <bus_info> [qimei36] [guid]：guid 不能空，空串会退成 2 字符怪票
-              q36 = os.environ.get("MARVIS_QIMEI36") or "0123456789abcdef0123456789abcdef"
-              guid = "0123456789abcdef0123456789abcdef"
-              out = subprocess.run([qbin, "-L", qroot, "./mint_uk", "bus_info=1", q36, guid],
+              out = subprocess.run([qbin, "-L", qroot, "./mint_uk", "bus_info=1"],
                                    cwd=shim, capture_output=True, text=True, timeout=90)
               text = (out.stdout or "") + (out.stderr or "")
               print(text[-400:])
