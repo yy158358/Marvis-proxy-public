@@ -413,13 +413,18 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
                             "delta": {"type": "input_json_delta", "partial_json": fn["arguments"]}})
 
         if not upstream_done:
-            if stream_status == 0:  # EOF without [DONE] is an incomplete response.
-                stream_status = 502
-            try:
-                ctx["pool"].on_server_error(acc["id"])
-            except Exception:
-                pass
-            return
+            # 有的上游不发 [DONE]：最后一包带 finish_reason / usage 后直接关连接。
+            # 这种情况要按正常结束处理，否则会记成 502，并且客户端收不到 message_delta/message_stop。
+            if stream_status == 0 and (stop_reason is not None or usage):
+                upstream_done = True
+            else:
+                if stream_status == 0:  # 真截断：既没有 [DONE]，也没有结束标记
+                    stream_status = 502
+                try:
+                    ctx["pool"].on_server_error(acc["id"])
+                except Exception:
+                    pass
+                return
         if think_open:
             yield ev("content_block_stop", {"type": "content_block_stop", "index": THINK_INDEX})
             think_open = False
@@ -460,10 +465,21 @@ def stream_events(ctx, name, acc, resp, input_tokens=0, slot="", t0=None, with_t
         except Exception:
             pass
         try:
-            O._record(ctx, "", name, slot, acc,
-                      {"completion_tokens": chars // 2, "total_tokens": chars // 2,
-                       "prompt_tokens_details": {"cache_read_tokens": O._cache_tokens(usage)}},
-                      time.time() - t0, True, stream_status,
+            # 上游最后一包会带真实 usage（input/cache/output），优先用它；
+            # 只有断流或上游没给时才退回按字符估算，并按首帧估算值兜底 prompt。
+            est = chars // 2
+            if usage:
+                u = dict(usage)
+                u.setdefault("completion_tokens", est)
+            else:
+                u = {"completion_tokens": est,
+                     "completion_tokens_details": {"reasoning_tokens": 0}}
+            u["prompt_tokens"] = int(u.get("prompt_tokens") or input_tokens or 0)
+            u["completion_tokens"] = int(u.get("completion_tokens") or 0)
+            u["total_tokens"] = u["prompt_tokens"] + u["completion_tokens"]
+            # _record 的 ms 参数是毫秒；这里必须换算，不能直接丢秒。
+            total_ms = int((time.time() - t0) * 1000)
+            O._record(ctx, "", name, slot, acc, u, total_ms, True, stream_status,
                       actual_model=(resp.headers.get("Marvis-Actual-Model") or "") if resp else "",
                       ttft_ms=first_ms or 0)
         except Exception:

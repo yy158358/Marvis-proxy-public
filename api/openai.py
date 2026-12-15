@@ -757,6 +757,7 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
     first_ms = None    # 首 token 时间（ms，从 t0 起算）
     reason_chars = 0
     usage_latest = None
+    saw_finish = False
     stream_status = 0
     upstream_done = False
     live.begin(rid, name, acc["id"])    # 实时输出速度：在途登记
@@ -791,18 +792,25 @@ def stream_chunks(ctx, name, slot, acc, resp, client_key="", t0=None):
                     if first_ms is None:
                         first_ms = int((now() - t0) * 1000)
                     live.tick_chars(rid, chars + reason_chars, name, acc["id"])
+                if obj["choices"][0].get("finish_reason"):
+                    saw_finish = True
                 if first:
                     d.setdefault("role", "assistant")
                     first = False
             yield "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
         if not upstream_done:
-            if stream_status == 0:  # EOF without the protocol terminator is truncated too.
-                stream_status = 502
-            try:
-                ctx["pool"].on_server_error(acc["id"])
-            except Exception:
-                pass
-            return
+            # 有的上游不发 [DONE]，最后一包带 finish_reason / usage 后直接关连接；
+            # 这算正常结束（否则会误记 502，客户端也拿不到结尾）。
+            if stream_status == 0 and (saw_finish or usage_latest):
+                upstream_done = True
+            else:
+                if stream_status == 0:  # 真截断
+                    stream_status = 502
+                try:
+                    ctx["pool"].on_server_error(acc["id"])
+                except Exception:
+                    pass
+                return
         stream_status = 200
         ctx["pool"].on_success(acc["id"])
         yield "data: [DONE]\n\n"
