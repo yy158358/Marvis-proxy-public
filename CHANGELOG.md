@@ -1,3 +1,15 @@
+## 0.4.0 — 2026-12-15
+
+**修复**
+
+- `/v1/messages` 的流式用量不再失真：以前只用「输出字符数 ÷ 2」估输出、`prompt_tokens` 完全不传（记成 0），上游最后一包其实带了真实 usage。现在优先用真实值，拿不到才退回估算，输入按首帧估算兜底。
+- 流式耗时单位修正：原来把 `time.time() - t0`（秒）当毫秒写进用量表，面板里显示成「2 毫秒」。现在统一换算成毫秒。
+- 不再把正常结束误判成 502：`main-auto` 上游不发 `data: [DONE]`，最后一包带 `finish_reason`/`usage` 后直接关连接。以前会被当成断流——用量表记 502，Anthropic 客户端也收不到 `message_delta`/`message_stop`。现在流里出现过 `finish_reason` 或 `usage` 即视为正常结束，`/v1/chat/completions` 与 `/v1/messages` 两条路径都已修。
+
+**CI**
+
+- `ci.yml` 触发路径补上 `api/**`、`core/**`、`cap/**`、`console/static/js/**`：业务代码改动以前完全不跑 CI，现在会走完整的六路（脚本 / Windows / 镜像×2 / 原生×2）。
+
 # 变更记录
 
 按「对外可见的行为」记，不记内部重构细节。倒序。
