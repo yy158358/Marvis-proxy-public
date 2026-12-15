@@ -252,13 +252,33 @@ def _etag_match(header, etag):
     return False
 
 
+def public_host(host):
+    """绑定地址不是客户端能连的地址。
+
+    ``0.0.0.0`` / ``::`` 表示「监听全部网卡」，把它原样写进客户端配置（或写进
+    /v1/wire/agents 的 gateway 字段）客户端连不上：Windows/macOS 会去连一个
+    不存在的本机地址，局域网设备则连到自己。所以对外一律报 127.0.0.1；要换
+    成别的（例如局域网 IP、反代域名），配 ``wire_base_url``。
+    """
+    h = str(host or "").strip()
+    if h in ("", "0.0.0.0", "::", "[::]", "*", "::0"):
+        return "127.0.0.1"
+    return h
+
+
 def provider_block(ctx, full=False):
     """服务的自我描述。full=True 时多带模型明细、账号池概况、进程信息。"""
     cfg = (ctx or {}).get("config") or {}
     models = (ctx or {}).get("models") or {}
     aliases = models.get("aliases") or []
     ids = [a.get("name") for a in aliases if a.get("name")]
-    base = "http://%s:%s" % (cfg.get("host"), cfg.get("port"))
+    override = str(cfg.get("wire_base_url") or "").strip().rstrip("/")
+    if override:
+        if override.endswith("/v1"):
+            override = override[:-3]
+        base = override
+    else:
+        base = "http://%s:%s" % (public_host(cfg.get("host")), cfg.get("port"))
     blk = {
         "object": "provider",
         "id": cfg.get("provider_id") or PROVIDER_DEFAULT_ID,
@@ -1059,7 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(501,
                                  "本服务不提供 %s；支持的端点见 /v1/info（chat / messages / responses / images）" % path,
                                  "not_implemented")
-            if path in ("/v1/wire/apply", "/v1/wire/rollback"):
+            if path in ("/v1/wire/apply", "/v1/wire/preview", "/v1/wire/rollback"):
                 # 会重写 ~/.claude、~/.codex、~/.dsh、~/.zcode 下的配置。
                 #
                 # 准入判据是「是不是这台机器的主人」，不是「库里有没有 API key」。

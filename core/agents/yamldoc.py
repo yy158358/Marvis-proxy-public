@@ -296,11 +296,14 @@ class YamlDoc:
         if not path:
             return self.root is not None
         empty_file = not any(line.strip() for line in self.lines)
+        # 根是插件列表时，整条链必须一次写完（下面会拼 `- id: x` + 逐层子段）。
+        # 逐级递归会每层都追加一条 `- id: x`，把文件写成一堆重复条目。
+        root_list = isinstance(self.root, YSeq) and bool(path) and isinstance(path[0], dict)
         if not empty_file:
-            if path[:-1] and self._lookup(tuple(path[:-1])) is None:
+            if not root_list and path[:-1] and self._lookup(tuple(path[:-1])) is None:
                 # 父段也不在：先建父段再回来。
                 self.ensure_block(tuple(path[:-1]))
-            if path[:-1] and self._lookup(tuple(path[:-1])) is None:
+            if not root_list and path[:-1] and self._lookup(tuple(path[:-1])) is None:
                 return False
         if path[:-1]:
             indent = self.child_indent(tuple(path[:-1]))

@@ -76,6 +76,29 @@ class ZcodeAdapter(Adapter):
         }
         return rule, model_id
 
+    def current(self):
+        """provider_config.json 里我们那条规则的 baseUrl，以及默认模型选择。"""
+        out = {"model": None, "base_url": None}
+        for rel in (PROVIDER_CONFIG, *self._optional_files()):
+            path = self.path(rel)
+            try:
+                text, _, _ = self.load_text(path)
+                doc = _load(text)
+            except (OSError, ValueError):
+                continue
+            config = doc.get("config") or {}
+            rules = ((config.get("providerConfigRules") or {}).get("providerRules") or [])
+            rule = next((r for r in rules if r.get("providerId") == PROVIDER_ID), None)
+            if rule:
+                out["base_url"] = ((rule.get("config") or {}).get("api") or {}).get("baseUrl")
+            selection = config.get("defaultModelSelection") or {}
+            if isinstance(selection, dict):
+                out["model"] = (selection.get("modelId") or selection.get("model")
+                                or selection.get("id") or out["model"])
+            if out["base_url"] or out["model"]:
+                break
+        return out
+
     # ---- 钩子 -----------------------------------------------------------
     def plan(self, model: str, effort: str | None) -> list[Entry]:
         entries: list[Entry] = []

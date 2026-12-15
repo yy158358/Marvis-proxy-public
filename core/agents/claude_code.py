@@ -79,6 +79,21 @@ class ClaudeCodeAdapter(Adapter):
     needs_restart = False
     shadows_env_keys = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL")
 
+    def current(self):
+        """settings.json 里我们管的两个值：模型名与 ANTHROPIC_BASE_URL。"""
+        out = {"model": None, "base_url": None}
+        path = self.path(SETTINGS)
+        try:
+            text, _, _ = self.load_text(path)
+            data = json_load(text)
+        except (OSError, ValueError):
+            return out
+        env = data.get("env") if isinstance(data, dict) else None
+        if isinstance(env, dict):
+            out["base_url"] = env.get("ANTHROPIC_BASE_URL")
+            out["model"] = data.get("model") or env.get("ANTHROPIC_MODEL")
+        return out
+
     def plan(self, model, effort):
         path = self.path(SETTINGS)
         text, _, _ = self.load_text(path)

@@ -11,7 +11,9 @@
 
 安全约定（这几条比功能重要）：
   * 不在 shell 环境变量里找 key。只认请求里给的 key，或者服务自己生成的那份。
-  * 写入前重读文件并与快照比对，不一致就拒绝，不静默覆盖别人手改的内容。
+  * 写入前重读文件，发现被外部改过只记 ``external_change`` 并在结果里提示，
+    不阻断写入（这类客户端会自己重写配置，拦下来就再也写不进去）；原内容照常
+    逐字节备份，回滚随时可用。
   * 全部走临时文件 + fsync + rename，写到一半崩掉不会留下半个配置文件。
 """
 
@@ -27,6 +29,7 @@ from core.agents import (
     names as agent_names,
     paths,
 )
+from core.agents.atomic import content_hash
 from core.agents.facts import Facts
 from core.agents.snapshot import SnapshotStore
 
@@ -82,10 +85,9 @@ def base_url_of(ctx):
     provider = _provider(ctx)
     url = provider.get("base_url") or ""
     if not url:
+        from serve import public_host
         cfg = ctx.get("config") or {}
-        host = cfg.get("host") or "127.0.0.1"
-        port = cfg.get("port") or 8088
-        return "http://%s:%s/v1" % (host, port)
+        return "http://%s:%s/v1" % (public_host(cfg.get("host")), cfg.get("port") or 8088)
     return url
 
 
@@ -191,6 +193,16 @@ def _build(ctx, agent_id, home, key=None, need_key=True):
     )
 
 
+def _provider_name(facts):
+    """网关自己的名字（``config.json`` 的 ``provider_name``）。
+
+    写进客户端配置的是「一条叫这个名的路由 + 一串模型」，所以汇报时说「写入了
+    Marvis Proxy」比说「写入了某个模型」准确 —— 模型只是这次顺手定的默认值。
+    """
+    provider = getattr(facts, "provider", None) or {}
+    return str(provider.get("display_name") or provider.get("name") or "Marvis Proxy")
+
+
 def _home(override=None):
     return paths.abs(override or paths.home())
 
@@ -217,6 +229,28 @@ def _result_dict(result):
         if value or name == "needs_restart":
             out[name] = value
     return out
+
+
+def _external_change(snap):
+    """快照里「我们最后写的内容」和磁盘现状对不上 → True。
+
+    只做提示，不拦。DSH 会在运行时自己重写 ``cordis.patch.yml``，所以对不上是
+    常态；把它显示成「文件被外部改过」，比拿它当写入的前置条件有用。
+    """
+    if not snap:
+        return False
+    for file_str, rec in (snap.get("files") or {}).items():
+        expected = rec.get("hash_written")
+        if not expected:
+            continue
+        try:
+            with open(file_str, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            return True
+        if content_hash(data) != expected:
+            return True
+    return False
 
 
 def agents(ctx, home=None):
@@ -246,6 +280,7 @@ def agents(ctx, home=None):
                     "files": [str(p) for p in adapter.all_paths()],
                     "needs_restart": adapter.needs_restart,
                     "wired": snap is not None,
+                    "external_change": _external_change(snap),
                     "applied": (snap or {}).get("applied"),
                     "snapshot_at": (snap or {}).get("created_at")}
         except Exception as exc:                      # noqa: BLE001 - 一个 agent 判断不了不能拖垮整页
@@ -293,22 +328,16 @@ def _same_gateway(base, gateway):
 
 
 def _current(adapter):
-    """现在这些文件里写的是哪个模型/地址 —— 给人看的摘要。"""
-    summary = {"model": None, "base_url": None}
-    for path in adapter.all_paths():
-        if not path.exists():
-            continue
-        if path.name == "settings.json":
-            data = json.loads(path.read_text(encoding="utf-8", errors="surrogateescape") or "{}")
-            env = data.get("env") or {}
-            summary["base_url"] = env.get("ANTHROPIC_BASE_URL")
-            summary["model"] = data.get("model")
-        elif path.name == "config.toml":
-            from core.agents import edit
-            text = path.read_text(encoding="utf-8", errors="surrogateescape")
-            summary["model"] = edit.toml_get_value(text, "model", None)
-            summary["base_url"] = edit.toml_get_value(text, "openai_base_url", None)
-    return summary
+    """现在这些文件里写的是哪个模型/地址 —— 给人看的摘要。
+
+    每种配置格式不同，读法交给适配器自己的 ``current()``；这里只兜住「读失败当
+    没读到」，不让一张卡把整页拖垮。
+    """
+    try:
+        got = adapter.current() or {}
+    except Exception:                                 # noqa: BLE001 - 只做展示
+        got = {}
+    return {"model": got.get("model"), "base_url": got.get("base_url")}
 
 
 # ---- 控制台要的只读数据 ---------------------------------------------------
@@ -532,9 +561,67 @@ def apply_model(ctx, model=None, effort=None, agent_ids=None, home=None, force=F
         top_warnings.append(_kw)
 
     return {"ok": True, "model": target.id, "display": target.display,
+            "provider": _provider_name(facts),
             "gateway": base_url_of(ctx), "effort": effort,
             "results": results, "not_installed": skipped,
             "warnings": top_warnings}
+
+
+def preview(ctx, model=None, effort=None, agent_ids=None, home=None, profile=None):
+    """只算不写：返回每个 agent 每个文件将要发生的改动。
+
+    和 apply 共用适配器的 plan()/render()，所以「先看看」看到的就是真执行会写
+    的内容；面板上的 diff 直接用它，不必再自己实现一遍。
+    """
+    root = _home(home)
+    targets = list(agent_ids or [])
+    unknown = [a for a in targets if a not in agent_names()]
+    if unknown:
+        raise WireError("未知 agent：%s；可选：%s" % (", ".join(unknown), ", ".join(agent_names())),
+                        code="unknown_agent")
+    facts = facts_from_ctx(ctx)
+    target = facts.find(model) if model else default_model(ctx, facts)
+    if target is None:
+        raise WireError(
+            "不存在模型 %r；可选：%s" % (model, ", ".join(m.id for m in facts.models)),
+            code="unknown_model",
+        )
+    effort = str(effort).strip() if effort else DEFAULT_EFFORT
+    # 预览要渲染出「真写进去会是什么」，所以手上得有一把真 key：优先用这次请求
+    # 带过来的（ctx 里已鉴权的那把）。一把都没有时不能现造（预览不该有副作用），
+    # 只能把凭据文件那一项略掉 —— 否则 diff 里会出现占位用的 "-"，比不显示还误导。
+    stored_key = ctx.get("wire_key")
+    out, skipped = [], []
+    for agent_id in agent_names():
+        if targets and agent_id not in targets:
+            continue
+        try:
+            adapter = _build(ctx, agent_id, root, stored_key, need_key=bool(stored_key))
+            if profile and agent_id == "dsh":
+                adapter.profile_hint = profile
+        except Exception as exc:                      # noqa: BLE001 - 一个坏不能拖垮全部
+            out.append({"agent": agent_id, "error": _clean(exc)})
+            continue
+        if not targets and not adapter.present():
+            skipped.append(agent_id)
+            continue
+        try:
+            one = adapter.preview(target.id, effort)
+        except Exception as exc:                      # noqa: BLE001 - 同上
+            out.append({"agent": agent_id, "error": _clean(exc), "files": [], "changed": False})
+            continue
+        if not stored_key:
+            keep = [f for f in one.get("files", [])
+                    if not str(f.get("path", "")).endswith(".credentials.yaml")]
+            if len(keep) != len(one.get("files", [])):
+                one["files"] = keep
+                one["changed"] = any(f.get("changed") for f in keep)
+                one.setdefault("warnings", []).append("预览没带鉴权 key，凭据文件的差异已略过")
+        out.append(one)
+    return {"ok": True, "model": target.id, "display": target.display,
+            "provider": _provider_name(facts),
+            "gateway": base_url_of(ctx), "effort": effort,
+            "results": out, "not_installed": skipped, "wrote": False}
 
 
 def rollback(ctx, agent_ids=None, home=None, force=False):
@@ -589,7 +676,7 @@ def status(ctx, home=None):
 # 只读的口不用 key（和 /v1/provider 一个待遇），会改文件的口必须带 key：
 # 这个接口能重写用户 ~/.claude、~/.codex 下的配置，不能让它对内网任意进程敞开。
 
-WRITE_ACTIONS = ("apply", "rollback")
+WRITE_ACTIONS = ("apply", "preview", "rollback")
 
 #: 只读动作 -> 处理函数。控制台刷新一次要打四五个口，这里统一成一张表。
 READ_ACTIONS = {
@@ -629,6 +716,10 @@ def handle(ctx, action, body=None):
                 force=bool(body.get("force")), key=body.get("key"),
                 profile=body.get("profile"),
             )
+        if action == "preview":
+            return 200, preview(ctx, body.get("model"), effort=body.get("effort"),
+                                agent_ids=body.get("agents"), home=body.get("home"),
+                                profile=body.get("profile"))
         if action == "rollback":
             return 200, rollback(ctx, agent_ids=body.get("agents"),
                                  home=body.get("home"), force=bool(body.get("force")))
@@ -653,6 +744,7 @@ def describe():
         "wire_keys": "/v1/wire/keys",
         "wire_health": "/v1/wire/health",
         "wire_apply": "/v1/wire/apply",
+        "wire_preview": "/v1/wire/preview",
         "wire_rollback": "/v1/wire/rollback",
         "console": "/",
     }

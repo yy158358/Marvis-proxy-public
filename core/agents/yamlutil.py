@@ -36,34 +36,109 @@ def block_indent(lines):
     return 6
 
 
-# ---- 扁平凭据库：``REF: value`` 一行一条 -------------------------------------
+# ---- 凭据库：``version: 1`` + ``refs:`` 段里一层 ``REF: value`` --------------
+#
+# 旧版 DSH 的凭据文件是扁平的 ``REF: value``；现在的格式是
+#
+#     version: 1
+#     refs:
+#       REF: value
+#
+# 顶级多出来的同名键会被当成「忽略的未知键」静默丢掉 —— 于是文件里明明写着 key，
+# 界面还是报「未检测到环境变量」。所以这里只往 ``refs:`` 里写，并顺手清掉旧位置。
+
+def _refs_span(lines):
+    """``refs:`` 段的 (header, end) 行号，end 开区间；没有就 None。"""
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == "refs:":
+            start = index
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip(" ")) == 0:
+            end = index
+            break
+    return start, end
+
+
+def _refs_insert_at(lines, span):
+    """新条目插在 ``refs:`` 段最后一个非空行之后（保留段尾空行）。"""
+    start, end = span
+    pos = start + 1
+    for index in range(start + 1, end):
+        if lines[index].strip():
+            pos = index + 1
+    return pos
+
 
 def cred_get(text, ref):
-    for line in text.splitlines():
+    lines = text.splitlines()
+    span = _refs_span(lines)
+    if span is not None:
+        for line in lines[span[0] + 1:span[1]]:
+            body = line.strip()
+            if body.startswith(ref + ":"):
+                return body.split(":", 1)[1].strip()
+    # 兼容旧文件：顶级那行也认，读得到照样能用来判断是否需要改写。
+    for line in lines:
         if line.startswith(ref + ":"):
             return line.split(":", 1)[1].strip()
     return None
 
 
 def cred_set(text, ref, value):
-    if cred_get(text, ref) == value:
-        return text
     newline = newline_of(text) if text else "\n"
     lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if line.startswith(ref + ":"):
-            lines[index] = "%s: %s" % (ref, value)
-            break
+    stray = any(line.startswith(ref + ":") and not line.startswith(" ") for line in lines)
+    if not stray and _refs_span(lines) is not None and cred_get(text, ref) == value:
+        return text
+    # 旧格式留下的顶级键必须先清掉，否则同一份文件里出现两个同名值。
+    before = len(lines)
+    lines = [line for line in lines
+             if not (line.startswith(ref + ":") and not line.startswith(" "))]
+    # 旧键清掉后行号会变，refs 段要重新定位。
+    span = _refs_span(lines)
+    if span is None:
+        # 没有 refs 段：先补 version，再在末尾起一段。
+        if not any(line.startswith("version:") for line in lines):
+            lines.insert(0, "version: 1")
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ["refs:", "  %s: %s" % (ref, value)]
     else:
-        lines.append("%s: %s" % (ref, value))
+        replaced = False
+        for index in range(span[0] + 1, span[1]):
+            line = lines[index]
+            if line.strip().startswith(ref + ":"):
+                indent = " " * (len(line) - len(line.lstrip(" ")))
+                lines[index] = "%s%s: %s" % (indent, ref, value)
+                replaced = True
+                break
+        if not replaced:
+            lines.insert(_refs_insert_at(lines, span), "  %s: %s" % (ref, value))
     return to_newline(newline.join(lines) + newline, newline)
 
 
 def cred_drop(text, ref):
     newline = newline_of(text) if text else "\n"
-    lines = [line for line in text.splitlines() if not line.startswith(ref + ":")]
+    lines = text.splitlines()
+    span = _refs_span(lines)
+    if span is not None:
+        drop = set()
+        for index in range(span[0] + 1, span[1]):
+            if lines[index].strip().startswith(ref + ":"):
+                drop.add(index)
+        lines = [line for index, line in enumerate(lines) if index not in drop]
+    lines = [line for line in lines
+             if not (line.startswith(ref + ":") and not line.startswith(" "))]
     body = newline.join(lines)
-    return body + newline if body else ""
+    return to_newline(body + newline, newline) if body else ""
 
 
 def reorder(obj, order):

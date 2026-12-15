@@ -79,7 +79,7 @@
       ]
     },
     {
-      "name": "hy3",
+      "name": "hy4-flash",
       "slot": "hy3",
       "desc": "槽位 hy3 现在实际落 hy4-flash（响应体与 Marvis 头都是 hy4-flash），无 reasoning；实测可读图",
       "reasoning_budget": 0,
@@ -93,8 +93,8 @@
       "context_window": 192000,
       "max_output_tokens": 32000,
       "alts": [
-        "hy3-native",
-        "hy4-flash"
+        "hy3",
+        "hy3-native"
       ]
     },
     {

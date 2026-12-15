@@ -84,6 +84,19 @@ class CodexAdapter(Adapter):
             })
         return {"models": rows}
 
+    def current(self):
+        """config.toml 顶层的 model 与 openai_base_url（ZCode 时代也写 openai_base_url）。"""
+        out = {"model": None, "base_url": None}
+        try:
+            text, _, _ = self.load_text(self.path(CONFIG))
+        except (OSError, ValueError):
+            return out
+        for key, field in (("model", "model"), ("openai_base_url", "base_url")):
+            found = toml_find_key(text, key, None)
+            if found:
+                out[field] = found[2]
+        return out
+
     # ---- 钩子 -----------------------------------------------------------
     def plan(self, model, effort):
         path = self.path(CONFIG)

@@ -221,6 +221,64 @@ def _code_of(raw):
         return ""
 
 
+_CJK_RANGES = ((0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0x3000, 0x303F),
+               (0x3040, 0x30FF), (0xAC00, 0xD7AF), (0xF900, 0xFAFF), (0xFF00, 0xFF60))
+
+
+def _is_cjk(ch):
+    o = ord(ch)
+    for lo, hi in _CJK_RANGES:
+        if lo <= o <= hi:
+            return True
+    return False
+
+
+def _chars_tokens(text):
+    """和 anthropic.estimate_tokens 同一套系数：中文 1.5 字/token，其它 4.4 字符/token。"""
+    if not text:
+        return 0.0
+    cjk = 0
+    for ch in text:
+        if _is_cjk(ch):
+            cjk += 1
+    return cjk / 1.5 + (len(text) - cjk) / 4.4
+
+
+def _estimate_input(payload):
+    """粗估这次请求的输入 token。只用来写日志 —— 上游拒绝时不会告诉我们体积。
+
+    返回 ``(est, imgs)``。图片按张粗算 1200：真实值取决于分辨率，这里只求量级。
+    """
+    total, imgs = 0.0, 0
+
+    def walk(item, is_json=False):
+        nonlocal total, imgs
+        if isinstance(item, str):
+            total += len(item) / 3.5 if is_json else _chars_tokens(item)
+        elif isinstance(item, list):
+            for one in item:
+                walk(one, is_json)
+        elif isinstance(item, dict):
+            kind = item.get("type")
+            if kind == "image_url" or "image_url" in item:
+                imgs += 1
+                total += 1200
+                return
+            for key in ("text", "content", "arguments", "input", "output"):
+                if key in item:
+                    walk(item[key], is_json or key in ("arguments", "input", "output"))
+            if kind is None and not any(k in item for k in ("text", "content", "arguments", "input", "output")):
+                total += len(json.dumps(item, ensure_ascii=False)) / 3.5
+
+    for m in payload.get("messages") or []:
+        walk(m.get("content") if isinstance(m, dict) else m)
+        if isinstance(m, dict):
+            walk(m.get("tool_calls"), True)
+            walk(m.get("tool_call_id"))
+    walk(payload.get("tools"), True)
+    return int(total), imgs
+
+
 def _classify(ctx, acc, status, raw, payload=None):
     """把上游错误映射成对外错误，并按规则给账号打分。"""
     code = msg = ""
@@ -257,6 +315,12 @@ def _classify(ctx, acc, status, raw, payload=None):
                              % (payload.get("model"), len(msgs), n_img, img_bytes / 1024.0,
                                 ",".join(sorted(payload.keys())), roles[:200], ctypes_,
                                 len(payload.get("tools") or []), payload.get("max_tokens")))
+            # 3000100「max input token error」只说明超了，不说超多少；请求体积又没别处可查。
+            # 这一行给个量级估算，下次再撞就能判断是「本来就大」还是「突然翻倍」。
+            est, est_imgs = _estimate_input(payload)
+            sys.stderr.write("[input] est=%d msgs=%d tools=%d imgs=%d max_tokens=%s code=%s\n"
+                             % (est, len(msgs), len(payload.get("tools") or []),
+                                est_imgs, payload.get("max_tokens"), code or "-"))
         sys.stderr.flush()
     if status == 401:
         api = ApiError(401, msg or "登录态过期", code or "unauthorized", "authentication_error")

@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import struct
 import time
 import urllib.request
@@ -332,6 +333,11 @@ def _esc_json(s):
 
 
 def _esc_more(s):
+    """按字节转义，输出与输入一一对应（每个字节 → 一个 ≤0xFF 的字符）。
+
+    调用方必须用 ``latin-1`` 把结果编回字节：若按 UTF-8 编，≥0x80 的字节会被拆成
+    两个字节，报文就悄悄变了（服务端只会回 -17，很难看出是这里的问题）。
+    """
     out = []
     for b in s:
         c = chr(b)
@@ -428,16 +434,16 @@ def fetch(app_key="0WIN06Y06DKV1IUQ", timeout=15, mac=None, no_log=False):
     pb = build_pb(app_key, guid, tm_ms, mac=mac, nic=nic, cpu=cpu, opsys=opsys)
     body = build_body(pb, app_key, tm_ms, frac_us, key, iv, nonce, RSA_N, RSA_E, pad_bytes)
     req = urllib.request.Request(
-        "https://snowflake.qq.com/ola/v2", data=body.encode(),
+        "https://snowflake.qq.com/ola/v2", data=body.encode("latin-1"),
         headers={"Content-Type": "application/json",
                  "User-Agent": "Firefox/89.0 Windows",
                  "Connection": "close"})
     raw = urllib.request.urlopen(req, timeout=timeout).read()
     resp = json.loads(raw)
     if resp.get("code") != 0:
-        raise RuntimeError("server code=%s" % resp.get("code"))
+        raise RuntimeError("server code=%s %s" % (resp.get("code"), resp.get("msg") or ""))
     plain = _aes_cbc_dec(base64.b64decode(resp["data"]), key, iv)
-    q36 = _pb_first_string(plain)
+    q36 = _check_q36(_pb_fields(plain))
     if not no_log:
         _log_q36(q36, mac, nic[1], cpu, opsys, app_key)
     return q36
@@ -460,26 +466,70 @@ def _log_q36(q36, mac, nic_name, cpu, opsys, app_key):
         pass  # 日志只是留痕，写不进去不应该让取票失败
 
 
-def _pb_first_string(b):
+def _pb_fields(b):
+    """扫一遍顶层 protobuf 字段，返回 {字段号: bytes 或 int}（同号取第一次出现的）。
+
+    响应尾部有 0x0e 这类不合法 wire type 的填充，遇到就停，不当作错误。
+    """
+    out = {}
     i = 0
     while i < len(b):
-        key, i = _read_varint(b, i)
+        try:
+            key, i = _read_varint(b, i)
+        except IndexError:
+            break
         f, w = key >> 3, key & 7
-        if w == 2:
-            l, i = _read_varint(b, i)
-            v = b[i:i + l]
-            i += l
-            if f == 1 and len(v) == 36:
-                return v.decode()
-        elif w == 0:
-            _, i = _read_varint(b, i)
-        elif w == 1:
-            i += 8
-        elif w == 5:
-            i += 4
-        else:
-            raise ValueError("unexpected wire type %d" % w)
-    raise ValueError("qimei36 not found")
+        try:
+            if w == 2:
+                l, i = _read_varint(b, i)
+                v = b[i:i + l]
+                if len(v) < l:
+                    break
+                i += l
+                out.setdefault(f, v)
+            elif w == 0:
+                v, i = _read_varint(b, i)
+                out.setdefault(f, v)
+            elif w == 1:
+                i += 8
+            elif w == 5:
+                i += 4
+            else:
+                break
+        except IndexError:
+            break
+    return out
+
+
+_Q36_RE = re.compile(r"[0-9a-f]{36}")
+_TICKET_RE = re.compile(r"[0-9a-f]{56}")
+
+
+def _check_q36(fields):
+    """确认拿到的是真指纹而不是占位值。
+
+    协议文档第 11 节：appKey 不在白名单时 code 仍是 0，但 field 1 是占位值；
+    这种响应没有 field 3 的 56 位 ticket。占位值一旦落库，之后请求全 403 且很难
+    定位，所以在源头拦掉，让调用方看到明确的异常。
+    """
+    v = fields.get(1)
+    text = v.decode("ascii", "replace") if isinstance(v, bytes) else ""
+    if not _Q36_RE.fullmatch(text):
+        raise RuntimeError("响应 field 1 不是 36 位十六进制 qimei36：%r" % (v,))
+    if len(set(text[:24])) < 3:
+        raise RuntimeError("qimei36 前缀退化，疑似占位值：%s" % text)
+    ticket = fields.get(3)
+    t = ticket.decode("ascii", "replace") if isinstance(ticket, bytes) else ""
+    if not _TICKET_RE.fullmatch(t):
+        raise RuntimeError("响应缺少 56 位 ticket，疑似占位值（app_key 可能不在白名单）：%s" % text)
+    return text
+
+
+def _pb_first_string(b):
+    v = _pb_fields(b).get(1)
+    if not isinstance(v, bytes):
+        raise ValueError("qimei36 not found")
+    return v.decode("ascii", "replace")
 
 
 def _read_varint(b, i):

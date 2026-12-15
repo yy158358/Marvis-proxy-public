@@ -826,11 +826,16 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 /* ---------- 21. 吐司 ---------- */
 .toast-stack {
+  /* 贴右下角时手机上很容易被忽略（还要跟页脚、悬浮按钮抢位置），放到视口正中，
+     淡入淡出。横向居中 + 纵向居中，靠 transform 抵消自身尺寸。 */
   position: fixed;
-  right: 18px; bottom: 18px;
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
   z-index: 120;
-  display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
   max-width: min(420px, calc(100vw - 36px));
+  /* 提示是纯展示，不该挡住底下的按钮。 */
+  pointer-events: none;
 }
 .toast {
   border-radius: var(--r);
@@ -839,6 +844,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   color: var(--paper-raised);
   font-size: 12.5px;
   line-height: 1.5;
+  text-align: center;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
   border-left: 2px solid var(--ink);
   animation: toast-in 0.28s var(--ease-out) both;
 }

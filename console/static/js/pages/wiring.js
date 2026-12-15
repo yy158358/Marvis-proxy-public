@@ -8,6 +8,7 @@
 
 import {
   api, h, esc, toast, toastError, ledTag, fmtIsoShort,
+  openModal, closeModal,
 } from '../core.js';
 
 export default {
@@ -120,8 +121,11 @@ export default {
           // changed 为空 = 文件本来就长这样（例如路由早就手配过、被复用），
           // 这时候说「已配置」会让人以为刚写了什么，直说没改动。
           const touched = (res.changed || []).length;
+          // 写进去的是一条「网关路由 + 全部模型」；默认模型只是其中一项的指向，
+          // 挂在提示里反而像「这次只配了那一个模型」，所以只报网关名。
+          const route = r.provider || 'Marvis Proxy';
           toast(touched
-            ? `${a.display_name} 已配置为 ${r.display || r.model || '默认模型'}`
+            ? `${a.display_name} 已接入 ${route}`
             : `${a.display_name} 已经就是这个配置，没有改动`,
             warns.length ? 'warn' : 'good');
           await refreshCards().catch((e2) => {
@@ -203,6 +207,29 @@ export default {
     const ASK_FORCE_APPLY = '这个工具的配置在上次写入后被外部改过，强制写入会覆盖那些改动。继续？';
     const ASK_FORCE_ROLLBACK = '这个工具的配置在上次写入后被外部改过，强制还原会覆盖现在的文件内容。继续？';
 
+    /* 以前这里用 window.confirm：手机浏览器和内嵌 WebView 里它可能静默返回 false，
+       用户只看到一行红字、点「继续」什么也没发生（DSH 配置漂移那次就是这么卡住的）。
+       改成页面内弹窗，返回 Promise<boolean>。 */
+    function ask(title, text, okLabel) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (value) => {
+          if (done) return;
+          done = true;
+          closeModal();
+          resolve(value);
+        };
+        openModal({
+          title,
+          body: h(`<p class="muted">${esc(text)}</p>`),
+          actions: [
+            { label: '取消', kind: 'btn-ghost', onClick: () => finish(false) },
+            { label: okLabel, kind: 'btn-primary', onClick: () => finish(true) },
+          ],
+        });
+      });
+    }
+
     /* 一键配置不带 key，也不带模型/强度：服务端自己发接入钥匙（mkx_）、自己挑默认
        模型和思考强度，一次把全部模型清单与能力上限写全。鉴权按 admin_token 判
        （留空 = 本机免鉴权），跟 /admin/* 同一条。 */
@@ -222,7 +249,7 @@ export default {
       try {
         return await callApply(ids, false);
       } catch (e) {
-        if (!isDrift(e.message) || !window.confirm(ASK_FORCE_APPLY)) throw e;
+        if (!isDrift(e.message) || !(await ask('配置被外部改过', ASK_FORCE_APPLY, '仍然写入'))) throw e;
         return callApply(ids, true);
       }
     }
@@ -231,7 +258,7 @@ export default {
       try {
         return await callRollback(ids, false);
       } catch (e) {
-        if (!isDrift(e.message) || !window.confirm(ASK_FORCE_ROLLBACK)) throw e;
+        if (!isDrift(e.message) || !(await ask('配置被外部改过', ASK_FORCE_ROLLBACK, '仍然还原'))) throw e;
         return callRollback(ids, true);
       }
     }

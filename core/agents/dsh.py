@@ -195,6 +195,37 @@ class DshAdapter(Adapter):
     def path(self, rel):
         return self._dsh_home() / rel
 
+    def current(self):
+        """patch 里 `agent-default-model` 指向的模型，以及路由表的 baseURL。
+
+        DSH 会在运行时自己重写这个文件，所以这里只做「尽量读准」：读坏了给 None，
+        不让面板因为一个读不懂的 YAML 就整页空白。
+        """
+        out = {"model": None, "base_url": None}
+        try:
+            text, newline, _ = self.load_text(self._profile_path() / PATCH)
+        except (OSError, ValueError, ProfileError):
+            return out
+        try:
+            doc = YamlDoc.parse(text, newline)
+        except Exception:                             # noqa: BLE001 - 只做展示
+            return out
+        model = doc.scalar((DEFAULT, "config", "model")) or doc.scalar((DEFAULT, "model"))
+        provider = doc.scalar((DEFAULT, "config", "provider")) or doc.scalar((DEFAULT, "provider"))
+        if model:
+            out["model"] = model
+        providers = (LLM, "config", "providers")
+        if provider:
+            out["base_url"] = doc.scalar(providers + (provider, "baseURL"))
+        if not out["base_url"]:
+            # 没有默认模型指向时，退而取我们自己的那条路由（或第一条有 baseURL 的）。
+            for key in doc.keys(providers):
+                base = doc.scalar(providers + (key, "baseURL"))
+                if base:
+                    out["base_url"] = base
+                    break
+        return out
+
     def all_paths(self):
         return [self._profile_path() / PATCH, self.path(CREDENTIALS)]
 
@@ -320,6 +351,10 @@ class DshAdapter(Adapter):
         provider = getattr(self, "_route_key", ROUTE)
         if provider == ROUTE:
             doc.ensure_block((LLM, "config", "providers"))
+            # 同名块已经在了就必须先删再插：insert 只负责追加，
+            # 重复点「一键配置」会一条条堆出好几份一模一样的 marvis-proxy。
+            if doc.node((LLM, "config", "providers", ROUTE)) is not None:
+                doc.delete_block((LLM, "config", "providers", ROUTE))
             doc.insert((LLM, "config", "providers"),
                        _route_block(model_id, effort or DEFAULT_EFFORT, base, display, target,
                                     catalog))
@@ -489,14 +524,16 @@ def _route_block(model, effort, base, display, target, models=None):
         # 不支持思考的模型（hy3、两个视觉模型）别给档位表 —— 给了等于承诺一个
         # 上游会忽略的开关。cap 缺失时按支持处理，保持老行为。
         if caps.get("reasoning", True):
+            # 只写上游真正认的四档（见 api/openai.py 的 EFFORT_LEVELS）。
+            # 不写 off：代理会把 off/none 一律抬到 reasoning_effort_floor，
+            # 给用户一个「关闭思考」的开关其实关不掉，只会让人以为没生效。
+            # 也不写 minimal / xhigh：那两个在代理侧会被折算成 low / max，
+            # 摆出来只增加选择成本。
             lines += [
                 "      reasoningEfforts:",
-                '        off: ""',
-                "        minimal: minimal",
                 "        low: low",
                 "        medium: medium",
                 "        high: high",
-                "        xhigh: xhigh",
                 "        max: max",
             ]
     return "\n".join(lines) + "\n"
