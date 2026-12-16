@@ -153,9 +153,10 @@ def save_history(hist, snap, day):
 
 
 def delta(rows, idx, key):
-    if idx + 1 >= len(rows):
+    """第 idx 条相对前一天的差值（rows 按日期升序）。"""
+    if idx <= 0:
         return None
-    cur, prev = rows[idx].get(key), rows[idx + 1].get(key)
+    cur, prev = rows[idx].get(key), rows[idx - 1].get(key)
     if cur is None or prev is None:
         return None
     return cur - prev
