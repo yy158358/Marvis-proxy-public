@@ -1,0 +1,47 @@
+name: stats
+
+# 每天抓一次下载量，写进 stats/。
+# 想立刻跑一次：Actions → stats → Run workflow。
+
+on:
+  schedule:
+    - cron: "20 1 * * *" # 09:20 北京时间
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stats
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 抓取下载量
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+        run: python3 dev/tools/stats_snapshot.py
+
+      - name: 提交 stats
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -z "$(git status --porcelain stats/)" ]; then
+            echo "统计没有变化，跳过提交"
+            exit 0
+          fi
+          git add stats/
+          git commit -m "stats: 下载量快照 $(date -u +%F)"
+          git push
