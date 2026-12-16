@@ -13,7 +13,10 @@
 #
 # 镜像里不放 gcc：tools/bionic_shim/*.so 是随仓库分发的垫片，实测在 glibc 上能直接加载。
 
-FROM python:3.12-slim
+# 基础镜像默认走 Docker Hub；CI 传 --build-arg BASE=mirror.gcr.io/library/python:3.12-slim
+# 绕开匿名拉取的 IP 限流（构建产物一致，只是从哪个镜像站取）。
+ARG BASE=python:3.12-slim
+FROM ${BASE}
 
 ENV PYTHONUNBUFFERED=1 \
     MARVIS_HOST=0.0.0.0 \

@@ -167,7 +167,11 @@ jobs:
           python3 deploy/check.py
 
       - name: 构建镜像
-        run: docker build -f deploy/docker/Dockerfile -t marvis-proxy:ci-${{ matrix.arch }} .
+        run: |
+          # 基础镜像走 Google 的 Docker Hub 镜像站：runner 匿名拉 docker.io 会被按 IP 限流（429）
+          docker build -f deploy/docker/Dockerfile \
+            --build-arg BASE=mirror.gcr.io/library/python:3.12-slim \
+            -t marvis-proxy:ci-${{ matrix.arch }} .
 
       - name: 起容器（假指纹只用于让通道就绪）
         run: |
