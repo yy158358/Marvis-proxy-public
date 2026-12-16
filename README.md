@@ -16,6 +16,28 @@
 
 > **使用范围**：本项目仅用于协议学习、研究与个人自用。请优先使用官方客户端，**不要使用主账号，不要共享账号，也不要用于商业转售**。
 
+## 下载统计
+
+[![下载量](https://img.shields.io/badge/dynamic/json?label=%E4%B8%8B%E8%BD%BD&query=%24.latest.total&suffix=%E6%AC%A1&url=https%3A%2F%2Fraw.githubusercontent.com%2Fyy158358%2FMarvis-proxy-public%2Fmain%2Fstats%2Fhistory.json&style=flat-square&color=1f6feb)](stats/README.md)
+
+<!-- stats-chart:start -->
+```mermaid
+pie showData
+    title 各版本下载次数（共 824 次）
+    "v0.3.3" : 149
+    "v0.3.8" : 80
+    "v0.4.1" : 77
+    "v0.3.2" : 73
+    "v0.3.5" : 72
+    "v0.3.1" : 69
+    "v0.3.0" : 67
+    "v0.2.1" : 55
+    "其它" : 182
+```
+<!-- stats-chart:end -->
+
+只统计 GitHub Release 附件的下载次数（源码自动打包的 zip 不提供计数）。图表与数据每天由 Actions 自动更新，明细和每日增量见 [stats/README.md](stats/README.md)。
+
 ## 界面
 
 <p align="center"><img src="docs/screenshots/overview.png" width="880" alt="控制台概览"></p>

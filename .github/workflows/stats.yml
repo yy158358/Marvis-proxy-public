@@ -34,14 +34,14 @@ jobs:
           TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
         run: python3 dev/tools/stats_snapshot.py
 
-      - name: 提交 stats
+      - name: 提交统计
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -z "$(git status --porcelain stats/)" ]; then
+          if [ -z "$(git status --porcelain stats/ README.md)" ]; then
             echo "统计没有变化，跳过提交"
             exit 0
           fi
-          git add stats/
+          git add stats/ README.md
           git commit -m "stats: 下载量快照 $(date -u +%F)"
           git push

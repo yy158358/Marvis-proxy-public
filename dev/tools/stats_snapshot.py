@@ -30,6 +30,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 STATS = os.path.join(ROOT, "stats")
 HISTORY = os.path.join(STATS, "history.json")
 PAGE = os.path.join(STATS, "README.md")
+README = os.path.join(ROOT, "README.md")
+CHART_START = "<!-- stats-chart:start -->"
+CHART_END = "<!-- stats-chart:end -->"
+CHART_TOP = 8
 KEEP_DAYS = 400          # history.json 里保留多少天
 SHOW_DAYS = 30           # README 里展示多少天
 
@@ -210,6 +214,42 @@ def render(hist, snap):
     return "\n".join(lines)
 
 
+def render_chart(snap):
+    """README 里的饼图（Mermaid，GitHub 自己渲染，不需要图片文件）。
+
+    只放前 CHART_TOP 个版本，其余并成「其它」，免得小版本把图挤成细线。
+    """
+    items = sorted(snap["versions"].items(), key=lambda kv: -kv[1]["total"])
+    rest = sum(item["total"] for _, item in items[CHART_TOP:])
+    lines = ["```mermaid", "pie showData",
+             "    title 各版本下载次数（共 %s 次）" % fmt(snap["total"])]
+    for tag, item in items[:CHART_TOP]:
+        if item["total"]:
+            lines.append('    "%s" : %d' % (tag, item["total"]))
+    if rest:
+        lines.append('    "其它" : %d' % rest)
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def update_readme(snap):
+    try:
+        with open(README, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        print("跳过 README：%s" % exc, file=sys.stderr)
+        return
+    start, end = text.find(CHART_START), text.find(CHART_END)
+    if start < 0 or end < start:
+        print("跳过 README：没找到 %s / %s 标记" % (CHART_START, CHART_END), file=sys.stderr)
+        return
+    block = CHART_START + "\n" + render_chart(snap) + "\n" + CHART_END
+    new = text[:start] + block + text[end + len(CHART_END):]
+    if new != text:
+        with open(README, "w", encoding="utf-8") as fh:
+            fh.write(new)
+
+
 def main():
     snap = collect()
     hist = save_history(load_history(), snap, today())
@@ -219,6 +259,7 @@ def main():
         fh.write("\n")
     with open(PAGE, "w", encoding="utf-8") as fh:
         fh.write(render(hist, snap))
+    update_readme(snap)
     print("总下载 %d（包 %d + 校验 %d），%d 个版本，已写入 stats/"
           % (snap["total"], snap["packages"], snap["checksums"], len(snap["versions"])))
     if not snap["traffic"]:
