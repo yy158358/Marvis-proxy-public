@@ -230,8 +230,8 @@ then
   say "     MARVIS_QIMEI36=<36位> python3 -u serve.py"
   say "   Windows / Android 客户端上的值一般在它的日志或配置里；用手机那台能跑通的值也可以。"
 fi
-if [ -f "$ROOT/dev/tests/selfcheck.py" ]; then
-  say "自检     : $PY $ROOT/dev/tests/selfcheck.py"
+if [ -f "$ROOT/tools/tests/selfcheck.py" ]; then
+  say "自检     : $PY $ROOT/tools/tests/selfcheck.py"
 else
   say "自检     : $PY $ROOT/deploy/check.py"
 fi

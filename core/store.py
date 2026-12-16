@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS usage (
   -- 含在 prompt_tokens 里）。缓存命中单价便宜两个数量级，算钱必须分开。
   cache_tokens      INTEGER DEFAULT 0,
   -- 首 token 时间（毫秒，从请求发出算）。输出速度要按「首 token 之后」的时长算，
-  -- 否则排队/排队重试的时间也会被算进生成耗时，速度会被低估 —— 见 dev/docs/07-控制台与前端.md。
+  -- 否则排队/排队重试的时间也会被算进生成耗时，速度会被低估 —— 见 docs/07-控制台与前端.md。
   ttft_ms           INTEGER DEFAULT 0,
   -- 生图任务花的额度点。上游生图接口不回 token/费用，只能拿钱包 used_tokens 差值量
   -- （见 core/imgmeter.py）。对话任务这一列恒为 NULL，费用按 token 公式现算。

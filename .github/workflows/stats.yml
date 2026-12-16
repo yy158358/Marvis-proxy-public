@@ -32,7 +32,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
-        run: python3 dev/tools/stats_snapshot.py
+        run: python3 tools/stats_snapshot.py
 
       - name: 提交统计
         run: |

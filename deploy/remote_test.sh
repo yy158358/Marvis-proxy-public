@@ -64,8 +64,8 @@ done
 # ---------- 2. 部署回归 ----------
 note ""
 note "--- 2. 部署回归 ---"
-if [ -f dev/tests/deploy_test.sh ]; then
-  if sh dev/tests/deploy_test.sh >/tmp/rt-deploy.out 2>&1; then
+if [ -f tools/tests/deploy_test.sh ]; then
+  if sh tools/tests/deploy_test.sh >/tmp/rt-deploy.out 2>&1; then
     ok "deploy_test.sh：$(grep -a '全部通过' /tmp/rt-deploy.out | tail -1)"
   else
     bad "deploy_test.sh 失败，最后 20 行："

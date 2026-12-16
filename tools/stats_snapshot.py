@@ -3,7 +3,7 @@
 
 跑在 GitHub Actions 里（`.github/workflows/stats.yml`），也可以本地手动跑：
 
-    GITHUB_TOKEN=ghp_xxx python3 dev/tools/stats_snapshot.py
+    GITHUB_TOKEN=ghp_xxx python3 tools/stats_snapshot.py
 
 输出两个文件：
 
@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 
 API = "https://api.github.com"
 REPO = os.environ.get("GITHUB_REPOSITORY") or "yy158358/Marvis-proxy-public"
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATS = os.path.join(ROOT, "stats")
 HISTORY = os.path.join(STATS, "history.json")
 PAGE = os.path.join(STATS, "README.md")

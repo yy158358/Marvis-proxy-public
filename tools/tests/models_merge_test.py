@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """models.json 模板合并的回归测试：改名、删除、指纹不变。
 
-    python3 dev/tests/models_merge_test.py        # 0 = 全过
-    python3 dev/tests/models_merge_test.py -v     # 顺带打印每次合并后的日志
+    python3 tools/tests/models_merge_test.py        # 0 = 全过
+    python3 tools/tests/models_merge_test.py -v     # 顺带打印每次合并后的日志
 
 只碰临时目录，不动仓库里的 models.json / models.example.json。
 """

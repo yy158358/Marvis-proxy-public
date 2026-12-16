@@ -67,10 +67,10 @@ jobs:
 
       - name: 部署回归（假仓库，26 项）
         run: |
-          if [ -f dev/tests/deploy_test.sh ]; then
-            sh dev/tests/deploy_test.sh
+          if [ -f tools/tests/deploy_test.sh ]; then
+            sh tools/tests/deploy_test.sh
           else
-            echo "仓库里没有 dev/，跳过回归（发布包里请用 deploy/remote_test.sh）"
+            echo "仓库里没有 tools/tests/deploy_test.sh，跳过回归（发布包里请用 deploy/remote_test.sh）"
           fi
 
       - name: install.sh --check 不得改动工作区
@@ -323,8 +323,8 @@ jobs:
 
       - name: 部署回归
         run: |
-          if [ -f dev/tests/deploy_test.sh ]; then
-            sh dev/tests/deploy_test.sh
+          if [ -f tools/tests/deploy_test.sh ]; then
+            sh tools/tests/deploy_test.sh
           else
             echo "没有 dev/，跳过"
           fi
