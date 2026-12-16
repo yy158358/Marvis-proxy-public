@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -33,7 +34,8 @@ PAGE = os.path.join(STATS, "README.md")
 README = os.path.join(ROOT, "README.md")
 CHART_START = "<!-- stats-chart:start -->"
 CHART_END = "<!-- stats-chart:end -->"
-CHART_TOP = 8
+CHART_DAYS = 30
+CHART_BASE = "https://quickchart.io/chart"
 KEEP_DAYS = 400          # history.json 里保留多少天
 SHOW_DAYS = 30           # README 里展示多少天
 
@@ -214,25 +216,48 @@ def render(hist, snap):
     return "\n".join(lines)
 
 
-def render_chart(snap):
-    """README 里的饼图（Mermaid，GitHub 自己渲染，不需要图片文件）。
+def chart_url(hist):
+    """每日累计下载的折线图地址（QuickChart 按 URL 里的数据画，仓库不放图片）。"""
+    rows = hist["days"][-CHART_DAYS:]
+    labels = [str(r.get("date") or "")[5:] for r in rows]
+    data = [int(r.get("total") or 0) for r in rows]
+    cfg = {
+        "type": "line",
+        "data": {
+            "labels": labels,
+            "datasets": [{
+                "label": "累计下载",
+                "data": data,
+                "borderColor": "#1f6feb",
+                "backgroundColor": "rgba(31,111,235,0.12)",
+                "fill": True,
+                "tension": 0.3,
+                "borderWidth": 2,
+                "pointRadius": 2,
+            }],
+        },
+        "options": {
+            "legend": {"display": False},
+            "plugins": {"datalabels": {"display": False}},
+            # y 轴不强制从 0 起，否则几百次的增长在图上几乎是一条直线
+            "scales": {"yAxes": [{"ticks": {"beginAtZero": False}}]},
+        },
+    }
+    query = urllib.parse.urlencode({
+        "c": json.dumps(cfg, ensure_ascii=False, separators=(",", ":")),
+        "w": "760", "h": "280", "bkg": "white", "f": "png",
+    })
+    return CHART_BASE + "?" + query
 
-    只放前 CHART_TOP 个版本，其余并成「其它」，免得小版本把图挤成细线。
-    """
-    items = sorted(snap["versions"].items(), key=lambda kv: -kv[1]["total"])
-    rest = sum(item["total"] for _, item in items[CHART_TOP:])
-    lines = ["```mermaid", "pie showData",
-             "    title 各版本下载次数（共 %s 次）" % fmt(snap["total"])]
-    for tag, item in items[:CHART_TOP]:
-        if item["total"]:
-            lines.append('    "%s" : %d' % (tag, item["total"]))
-    if rest:
-        lines.append('    "其它" : %d' % rest)
-    lines.append("```")
-    return "\n".join(lines)
+
+def render_chart(hist):
+    """README 里的曲线图：一张外链图片 + 一行说明，仓库里不落文件。"""
+    return ("![每日累计下载](%s)\n\n"
+            "最近 %d 天每天的累计下载次数；数据点为空的日子说明那天没有抓到快照。"
+            % (chart_url(hist), CHART_DAYS))
 
 
-def update_readme(snap):
+def update_readme(hist):
     try:
         with open(README, encoding="utf-8") as fh:
             text = fh.read()
@@ -243,7 +268,7 @@ def update_readme(snap):
     if start < 0 or end < start:
         print("跳过 README：没找到 %s / %s 标记" % (CHART_START, CHART_END), file=sys.stderr)
         return
-    block = CHART_START + "\n" + render_chart(snap) + "\n" + CHART_END
+    block = CHART_START + "\n" + render_chart(hist) + "\n" + CHART_END
     new = text[:start] + block + text[end + len(CHART_END):]
     if new != text:
         with open(README, "w", encoding="utf-8") as fh:
@@ -259,7 +284,7 @@ def main():
         fh.write("\n")
     with open(PAGE, "w", encoding="utf-8") as fh:
         fh.write(render(hist, snap))
-    update_readme(snap)
+    update_readme(hist)
     print("总下载 %d（包 %d + 校验 %d），%d 个版本，已写入 stats/"
           % (snap["total"], snap["packages"], snap["checksums"], len(snap["versions"])))
     if not snap["traffic"]:

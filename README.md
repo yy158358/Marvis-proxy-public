@@ -21,22 +21,12 @@
 [![下载量](https://img.shields.io/badge/dynamic/json?label=%E4%B8%8B%E8%BD%BD&query=%24.latest.total&suffix=%E6%AC%A1&url=https%3A%2F%2Fraw.githubusercontent.com%2Fyy158358%2FMarvis-proxy-public%2Fmain%2Fstats%2Fhistory.json&style=flat-square&color=1f6feb)](stats/README.md)
 
 <!-- stats-chart:start -->
-```mermaid
-pie showData
-    title 各版本下载次数（共 824 次）
-    "v0.3.3" : 149
-    "v0.3.8" : 80
-    "v0.4.1" : 77
-    "v0.3.2" : 73
-    "v0.3.5" : 72
-    "v0.3.1" : 69
-    "v0.3.0" : 67
-    "v0.2.1" : 55
-    "其它" : 182
-```
+![每日累计下载](https://quickchart.io/chart?c=%7B%22type%22%3A%22line%22%2C%22data%22%3A%7B%22labels%22%3A%5B%2212-12%22%2C%2212-13%22%2C%2212-14%22%2C%2212-15%22%2C%2212-16%22%5D%2C%22datasets%22%3A%5B%7B%22label%22%3A%22%E7%B4%AF%E8%AE%A1%E4%B8%8B%E8%BD%BD%22%2C%22data%22%3A%5B626%2C661%2C728%2C746%2C824%5D%2C%22borderColor%22%3A%22%231f6feb%22%2C%22backgroundColor%22%3A%22rgba%2831%2C111%2C235%2C0.12%29%22%2C%22fill%22%3Atrue%2C%22tension%22%3A0.3%2C%22borderWidth%22%3A2%2C%22pointRadius%22%3A2%7D%5D%7D%2C%22options%22%3A%7B%22legend%22%3A%7B%22display%22%3Afalse%7D%2C%22plugins%22%3A%7B%22datalabels%22%3A%7B%22display%22%3Afalse%7D%7D%2C%22scales%22%3A%7B%22yAxes%22%3A%5B%7B%22ticks%22%3A%7B%22beginAtZero%22%3Afalse%7D%7D%5D%7D%7D%7D&w=760&h=280&bkg=white&f=png)
+
+最近 30 天每天的累计下载次数；数据点为空的日子说明那天没有抓到快照。
 <!-- stats-chart:end -->
 
-只统计 GitHub Release 附件的下载次数（源码自动打包的 zip 不提供计数）。图表与数据每天由 Actions 自动更新，明细和每日增量见 [stats/README.md](stats/README.md)。
+只统计 GitHub Release 附件的下载次数（源码自动打包的 zip 不提供计数）。曲线与数据每天由 Actions 自动更新；12-16 之前的点按当时的记录补入，同一天多次只留最后一次。明细和每日增量见 [stats/README.md](stats/README.md)。
 
 ## 界面
 
