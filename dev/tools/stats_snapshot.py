@@ -252,10 +252,8 @@ def chart_url(hist):
 
 
 def render_chart(hist):
-    """README 里的曲线图：一张外链图片 + 一行说明，仓库里不落文件。"""
-    return ("![每日累计下载](%s)\n\n"
-            "最近 %d 天每天的累计下载次数；数据点为空的日子说明那天没有抓到快照。"
-            % (chart_url(hist), CHART_DAYS))
+    """README 里的曲线图：只放一张外链图片，不写说明文字。"""
+    return "![每日累计下载](%s)" % chart_url(hist)
 
 
 def update_readme(hist):
