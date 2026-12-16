@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # marvis-proxy 容器镜像（arm64 / amd64 同一个文件）
 #
 #   arm64（原生，推荐）：
