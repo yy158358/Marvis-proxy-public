@@ -326,7 +326,7 @@ jobs:
           if [ -f tools/tests/deploy_test.sh ]; then
             sh tools/tests/deploy_test.sh
           else
-            echo "没有 dev/，跳过"
+            echo "没有 tools/tests/deploy_test.sh，跳过"
           fi
 
       - name: 收尾（日志 + 杀进程）
