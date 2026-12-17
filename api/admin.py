@@ -116,7 +116,8 @@ def _save(ctx, info, source):
     pool.wait_qimei36(acc_id)          # 新号在场时先拿到它的设备指纹，探活才有意义
     row = pool.get(acc_id)
     probe = chat_cap.probe({"openid": row["openid"], "access_token": row["access_token"],
-                            "guid": row["guid"], "login_type": row["login_type"]}, ctx["config"])
+                            "guid": row["guid"], "login_type": row["login_type"],
+                            "qimei36": row["qimei36"]}, ctx["config"])
     return {"ok": True, "id": acc_id, "openid": (row["openid"] or "")[:6] + "…",
             "token_len": len(row["access_token"] or ""),
             "has_refresh": bool(row["refresh_token"]),
@@ -303,8 +304,11 @@ def probe_all(ctx, body=None):
 
     def one(row):
         t0 = time.time()
+        # 必须带账号自己的设备码：不带就回退到全局那枚，四个号共用同一指纹，
+        # 上游按「多设备共用」直接 403 4100404，一键探测就永远 0/4（2026-12-17）。
         r = chat_cap.probe({"openid": row["openid"], "access_token": row["access_token"],
-                            "guid": row["guid"], "login_type": row["login_type"]}, config)
+                            "guid": row["guid"], "login_type": row["login_type"],
+                            "qimei36": row["qimei36"]}, config)
         return {
             "id": row["id"],
             "openid": (row["openid"] or "")[:6] + "…",
@@ -507,7 +511,8 @@ def _probe_slots_locked(ctx, auto, extras=None):
         return {"ok": True, "auto": bool(auto), "at": "", "total": 0, "passed": 0,
                 "ms": 0, "slots": [], "error": "池里没有账号，探不了"}
     acc = {"openid": row["openid"], "access_token": row["access_token"],
-           "guid": row["guid"], "login_type": row["login_type"]}
+           "guid": row["guid"], "login_type": row["login_type"],
+           "qimei36": row["qimei36"]}
     timeout = float(config.get("slot_probe_timeout") or 45)
 
     def one(slot):

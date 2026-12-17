@@ -64,5 +64,7 @@
   "wire_model": "",
   "image_prompt_hints": true,
   "config_path": "",
-  "risk_rotate_qimei": true
+  "risk_rotate_qimei": true,
+  "risk_rotate_wait_sec": 3,
+  "risk_switch_account": true
 }

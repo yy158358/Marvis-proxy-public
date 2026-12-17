@@ -9,6 +9,7 @@ import urllib.error
 import uuid
 
 from cap import chat as chat_cap
+from cap import device as device_cap
 from cap import guard as guard_cap
 from core import live
 from core import risk as risk_cap
@@ -559,13 +560,16 @@ def chat(ctx, body, client_key):
                            "account_busy", "rate_limit_error", headers={"Retry-After": "2"})
         raise ApiError(503, "账号池里没有可用账号，请先在 /admin/login/start 加号", "no_account", "service_unavailable")
     # pick(..., reserve=True) 已经原子预留并发名额；后续统一由 _rel()/finally 释放。
+    # rel_id 记住「名额是哪个号的」：风控切号后 acc 会指向新号，用 acc["id"] 释放会把
+    # 旧号的名额永久漏掉（计数只增不减，最后卡在 account_max_concurrency）。
+    rel_id = acc["id"]
     rel_done = False
 
     def _rel():
         nonlocal rel_done
         if not rel_done:
             rel_done = True
-            pool.release(acc["id"])
+            pool.release(rel_id)
 
     # 预算决策：推理模型把 max_tokens 当「思考+正文」总预算，太小时正文一个字都轮不到。
     # 三层 = 分档下限(models.json) / 带图带 tools 事前抬 / 客户端没给时兜底。
@@ -581,10 +585,9 @@ def chat(ctx, body, client_key):
         sys.stderr.write("[guard] 命中策略记忆 fp=%s level=%d\n" % (grd_fp, grd_level))
         sys.stderr.flush()
     payload = chat_cap.body(slot, messages, want_stream, level=grd_level, ctx=ctx, **kw)
-    # dev_ext: None=跟配置；True=这次强制补 Ual-Access-MarvisExt（风控 4100404 的自愈路径）
-    dev_ext = None
     # 风控自愈：4100404 二次命中时先换一枚设备指纹再重试，换过仍失败才整池暂停
     q36_rotated = False
+    acc_switched = False
 
     def _rotate_qimei(stream_flag):
         """换设备码并刷新手里的账号行。返回 True 表示换好了、可以重试。"""
@@ -598,16 +601,45 @@ def chat(ctx, body, client_key):
         fresh = pool.get(acc["id"])
         if fresh is not None:
             acc = fresh
-        sys.stderr.write("[risk] 4100404 → 账号 #%d 换设备码 %s 后重试%s\n"
-                         % (acc["id"], newq, "（流式）" if stream_flag else ""))
+        wait = float(config.get("risk_rotate_wait_sec", 3) or 0)
+        sys.stderr.write("[risk] 4100404 → 账号 #%d 换设备码 %s，等 %.0fs 再试%s\n"
+                         % (acc["id"], newq, wait, "（流式）" if stream_flag else ""))
+        sys.stderr.flush()
+        if wait > 0:
+            time.sleep(wait)
+        return True
+    def _switch_account(stream_flag):
+        """换到池里另一个正常号。返回 True 表示换好了、可以重试。单请求只换一次。"""
+        nonlocal acc, acc_switched
+        if acc_switched or not config.get("risk_switch_account", True):
+            return False
+        acc_switched = True
+        new = pool.switch_active(acc["id"])
+        if new is None:
+            sys.stderr.write("[risk] 4100404 → 池里没有别的正常号可切\n")
+            sys.stderr.flush()
+            return False
+        nonlocal rel_id, rel_done
+        old_id, acc = acc["id"], new
+        # 名额跟着换号走：归还旧号的，占住新号的（不换的话旧号计数会永久泄漏）
+        try:
+            pool.release(rel_id)
+            pool.acquire(acc["id"])
+            rel_id = acc["id"]
+            rel_done = False
+        except Exception:
+            pass
+        sys.stderr.write("[risk] 4100404 → 账号 #%d 仍在风控，切到 #%d 重试%s\n"
+                         % (old_id, acc["id"], "（流式）" if stream_flag else ""))
         sys.stderr.flush()
         return True
-    # 循环里处理四类重试：401 续期、403 护栏升级、403 风控补设备头、预算不足重算
+
+    # 循环里处理四类重试：401 续期、403 护栏升级、403 风控换码、预算不足重算
     for attempt in range(1, 7):
         try:
             meta = chat_cap.request_meta(slot)
             if want_stream:
-                resp = chat_cap.stream(acc, config, payload, ext=dev_ext, meta=meta)
+                resp = chat_cap.stream(acc, config, payload, meta=meta)
                 st = getattr(resp, "status", 200)
                 _ti = meta.get("_timing") or {}
                 _timing_set(connect_ms=_ti.get("connect_ms"), reused=_ti.get("reused"))
@@ -632,16 +664,12 @@ def chat(ctx, body, client_key):
                         payload = chat_cap.body(slot, messages, want_stream,
                                                 level=grd_level, ctx=ctx, **kw)
                         continue
-                    if st == 403 and _code_of(raw_err) == "4100404" and dev_ext is not True:
-                        dev_ext = True
-                        sys.stderr.write("[device] 403 4100404 风控 → 补发 Ual-Access-MarvisExt 重试（流式）\n")
-                        sys.stderr.flush()
-                        continue
                     if st == 403 and _code_of(raw_err) == "4100404" and _rotate_qimei(True):
-                        dev_ext = True
+                        continue
+                    if st == 403 and _code_of(raw_err) == "4100404" and _switch_account(True):
                         continue
                     if st == 403 and _code_of(raw_err) == "4100404":
-                        # 补过设备头、又换过设备码（或换码被关掉/没换成）仍是风控码 → 不是单账号问题，整池暂停
+                        # 换过设备码（或换码被关掉/没换成）仍是风控码 → 不是单账号问题，整池暂停
                         _until = risk_cap.pause(config.get("risk_pause_sec") or 900,
                                                 "403/4100404")
                         sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s（流式）\n"
@@ -672,7 +700,13 @@ def chat(ctx, body, client_key):
                     guard_cap.remember(ctx, grd_fp, grd_level)
                     guard_cap.note_ok()
                 return ("stream", name, slot, acc, resp, {"budget_raised": raised})
-            status, hdrs, raw, ms = chat_cap.call(acc, config, payload, ext=dev_ext, meta=meta)
+            status, hdrs, raw, ms = chat_cap.call(acc, config, payload, meta=meta)
+        except device_cap.MarvisExtError as e:
+            sys.stderr.write("[marvis_ext] %s\n" % e)
+            sys.stderr.flush()
+            _record(ctx, client_key, name, slot, acc, {}, 0, want_stream, 503)
+            _rel()
+            raise ApiError(503, str(e), "uskey_ticket_failed", "server_error")
         except ApiError:
             # _classify 已经把上游 4xx 翻译成对外的 ApiError（状态码、code、param 都在里面），
             # 原样抛给客户端；再包一层 502 会让 400 变成「连接上游失败」，排查全靠猜。
@@ -714,16 +748,12 @@ def chat(ctx, body, client_key):
             sys.stderr.flush()
             payload = chat_cap.body(slot, messages, want_stream, level=grd_level, ctx=ctx, **kw)
             continue
-        if status == 403 and _code_of(raw) == "4100404" and dev_ext is not True:
-            dev_ext = True
-            sys.stderr.write("[device] 403 4100404 风控 → 补发 Ual-Access-MarvisExt 重试\n")
-            sys.stderr.flush()
-            continue
         if status == 403 and _code_of(raw) == "4100404" and _rotate_qimei(False):
-            dev_ext = True
+            continue
+        if status == 403 and _code_of(raw) == "4100404" and _switch_account(False):
             continue
         if status == 403 and _code_of(raw) == "4100404":
-            # 补过设备头、换过设备码仍是风控码 → 整池暂停，别再去敲门
+            # 换过设备码、也试过切号，仍是风控码 → 大概率是出口 IP/环境级，整池暂停
             _until = risk_cap.pause(config.get("risk_pause_sec") or 900, "403/4100404")
             sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s\n" % iso(_until))
             sys.stderr.flush()

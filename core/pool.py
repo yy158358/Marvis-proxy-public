@@ -231,6 +231,26 @@ class Pool(object):
         row = self.store.q1("SELECT id FROM accounts WHERE status='active' ORDER BY id LIMIT 1")
         return int(row["id"]) if row is not None else 0
 
+    def switch_active(self, exclude_id=0):
+        """换到池里另一个正常号（按 id 顺序找第一个不等于 exclude 的）。
+
+        只在「这个号被风控」时由 api 层调用；返回新的账号行，找不到返回 None。
+        """
+        try:
+            exclude_id = int(exclude_id or 0)
+        except (TypeError, ValueError):
+            exclude_id = 0
+        rows = [r for r in (self.store.q("SELECT * FROM accounts WHERE status='active' ORDER BY id") or [])
+                if int(r["id"]) != exclude_id]
+        if not rows:
+            return None
+        # 按 id 顺序取「当前号后面的第一个」，到末尾绕回开头 —— 四个号时是 1→3→8→9→1，
+        # 不会像「取第一个不等于自己的」那样在两个号之间来回弹。
+        after = [r for r in rows if int(r["id"]) > exclude_id]
+        row = after[0] if after else rows[0]
+        self.set_current(int(row["id"]))
+        return self.get(int(row["id"]))
+
     def set_current(self, account_id):
         """把某个号设为在岗。写回 config.json，重启后仍然生效。"""
         row = self.get(account_id)

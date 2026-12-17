@@ -822,7 +822,19 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .modal-x:hover { border-color: var(--rule); color: var(--ink); }
 .modal-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
-.modal-foot { padding: 13px 16px; border-top: 1px solid var(--rule); display: flex; gap: 9px; justify-content: flex-end; }
+.modal-foot { padding: 13px 16px; border-top: 1px solid var(--rule); display: flex; gap: 9px; justify-content: flex-end; flex-wrap: wrap; }
+/* 手机上动作按钮多（探活/续期/切号/启停/备注/删除），一行塞不下，改两列等宽 */
+@media (max-width: 560px) {
+  .modal { width: 100%; max-height: 92vh; border-radius: 14px; }
+  .modal-foot {
+    position: sticky; bottom: 0; z-index: 2;
+    background: var(--paper-raised);
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 11px 14px;
+  }
+  .modal-foot .btn { width: 100%; padding: 10px 8px; font-size: 12.5px; }
+  /* 按钮数为奇数时，最后一个（删除）横跨整行，不留空格子 */
+  .modal-foot .btn:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
 
 /* ---------- 21. 吐司 ---------- */
 .toast-stack {
@@ -1333,15 +1345,18 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .acc-quota-num em { margin-left: auto; }
 }
 
-/* 账号详情弹窗：键值两列，指纹与凭证用等宽 */
-.acc-detail { display: flex; flex-direction: column; gap: 14px; }
-.acc-dl {
-  display: grid; grid-template-columns: 84px minmax(0, 1fr);
-  gap: 9px 14px; margin: 0; font-size: 12px; line-height: 1.5;
+/* 账号详情弹窗：格子化键值表。桌面两列、手机两列，长的占整行，
+   比原来一列到底的 <dl> 短得多（手机上不用滚就能看到动作按钮）。 */
+.acc-detail { display: flex; flex-direction: column; gap: 13px; }
+.acc-kv-list {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 16px;
 }
-.acc-dl dt { color: var(--ink-3); }
-.acc-dl dd { margin: 0; color: var(--ink); word-break: break-word; }
-.acc-dl dd.is-mono { font-family: var(--mono); font-size: 11.5px; letter-spacing: 0.02em; }
+.acc-kv { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.acc-kv.wide { grid-column: 1 / -1; }
+.acc-kv .k { color: var(--ink-3); font-size: 10.5px; letter-spacing: .04em; }
+.acc-kv .v { color: var(--ink); font-size: 12px; line-height: 1.5; word-break: break-word; }
+.acc-kv.mono .v { font-family: var(--mono); font-size: 11.5px; letter-spacing: .02em; }
 /* 设备指纹后面的刷新小图标：点一下换一枚新设备码 */
 .acc-q36-refresh {
   display: inline-flex; align-items: center; justify-content: center;
@@ -1362,8 +1377,19 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .acc-detail-note-label { color: var(--ink-3); flex: 0 0 auto; }
 .acc-detail-note-text { color: var(--ink-2); word-break: break-word; }
+.acc-kv.is-probe .v { color: #12734F; font-family: var(--mono); font-size: 11.5px; font-weight: 500; }
+/* 探活失败：同一格换成朱红，和「朱红=出错」的既有语义一致 */
+.acc-kv.is-probe-bad .v { color: var(--vermilion); }
+
+/* 手机上格子再紧一点：间距缩小，整块高度大概少三分之一 */
 @media (max-width: 560px) {
-  .acc-dl { grid-template-columns: 72px minmax(0, 1fr); gap: 8px 10px; }
+  .acc-detail { gap: 11px; }
+  .acc-kv-list { gap: 9px 12px; }
+  .acc-kv .k { font-size: 10px; }
+  .acc-kv .v { font-size: 12px; }
+  .acc-kv.mono .v { font-size: 11px; line-height: 1.5; }
+  .acc-q36-refresh { width: 22px; height: 22px; margin-left: 8px; vertical-align: -6px; }
+  .acc-detail-note { padding-top: 10px; }
 }
 
 /* ---------- 30. 卡片化统计板（2026-11-27，仅用量页试点） ---------- */

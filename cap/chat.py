@@ -248,14 +248,21 @@ def _put_conn(aid, conn):
 class _Resp(object):
     """像 urlopen 的返回一样被用的响应：status/headers/read/readline/close。
 
-    和原版唯一的语义差别在 close：流读完了（will_close 为假）就还给池子，
-    没读完就丢掉——半读的连接再复用，下一个请求会从上一段的尾巴开始解析。
+    close 的语义：
+      · 流式响应（`stream()` 返回的）**一律不复用连接**——直接断开。
+        原因：复用得先把没读完的数据吞干净（`read(65536)` + `read(1)`），
+        而上游挂起、客户端中途停止时这个吞数据动作会一直阻塞到 socket 超时
+        （sse_idle_timeout / http_timeout，默认 180s），期间并发名额不归还，
+        风控恢复后集中重试就会被自己的僵尸连接顶成 429/503。
+      · 非流式（`call()` 用的）才考虑复用：读完了（will_close 为假）才还池子，
+        没读完就丢掉——半读的连接再复用，下一个请求会从上一段的尾巴开始解析。
     """
 
-    def __init__(self, conn, resp, aid):
+    def __init__(self, conn, resp, aid, stream=False):
         self._conn = conn
         self._resp = resp
         self._aid = aid
+        self._stream = bool(stream)
         self._closed = False
         self.status = resp.status
         self.headers = resp.headers
@@ -275,12 +282,13 @@ class _Resp(object):
         if self._closed:
             return
         self._closed = True
+        # 流式响应直接断，不做任何 drain（见类注释）
         # 读完（isclosed）恰恰说明可以复用；will_close 才是「对端要关」
-        reusable = not self._resp.will_close
+        reusable = (not self._stream) and not self._resp.will_close
         if reusable:
             try:
                 # 最多再吞 64KB 未读数据；超过说明调用方主动放弃了流，不值得为它阻塞。
-                left = self._resp.read(65536)
+                self._resp.read(65536)
                 if self._resp.read(1):
                     reusable = False
             except Exception:
@@ -309,7 +317,7 @@ class _Resp(object):
         return False
 
 
-def open_request(account, config, payload, timeout=None, ext=None, meta=None):
+def open_request(account, config, payload, timeout=None, ext=None, meta=None, stream=False):
     """打开一次 POST。返回的响应必须 close（异常路径也一样），连接才会归池。"""
     t = timeout or config.get("http_timeout") or 180
     hdrs = headers(account, config, ext, meta=meta)
@@ -343,7 +351,7 @@ def open_request(account, config, payload, timeout=None, ext=None, meta=None):
         tinfo = meta.setdefault("_timing", {})
         tinfo["connect_ms"] = round(connect_ms, 1)
         tinfo["reused"] = reused
-    return _Resp(conn, resp, aid)
+    return _Resp(conn, resp, aid, stream=stream)
 
 
 def call(account, config, payload, timeout=None, ext=None, meta=None):
@@ -381,7 +389,7 @@ def stream(account, config, payload, timeout=None, ext=None, meta=None):
     sse_idle_timeout（默认 180s）：两块数据之间超过这个时间判上游卡死，
     iter_sse 会吐一个 timeout 事件并结束，避免请求线程被永久占住。
     """
-    resp = open_request(account, config, payload, timeout, ext, meta=meta)
+    resp = open_request(account, config, payload, timeout, ext, meta=meta, stream=True)
     _apply_idle_timeout(resp, config.get("sse_idle_timeout") or 0)
     return resp
 

@@ -51,6 +51,11 @@ def _qimei36(config, ctx):
     return v if len(v) == 36 else ""
 
 
+class MarvisExtError(RuntimeError):
+    """出票失败。以前会静默退回随机 uskey（请求必然 403 4100404，看着却像"风控认了本机"），
+    现在直接抛出去，由 api 层转成 503 让用户看到「出票失败」。"""
+
+
 def marvis_ext(guid, req_scene=1, task_type="user", profile=None,
                config=None, ctx=None, sub_scene=None,
                bus_info=None, openid="", login_type="6", nonce=None, qimei=None):
@@ -85,13 +90,15 @@ def marvis_ext(guid, req_scene=1, task_type="user", profile=None,
     if bus_info and cfg.get("uskey_mint", True):
         ticket = uskey_cap.mint(bus_info, guid=guid or "", openid=openid,
                                 login_type=login_type, qimei=q36 or None)
-        if not ticket and not _WARNED["random_uskey"]:
-            # 静默退回随机票是最贵的坑：请求一定被上游 403 4100404，
-            # 却看着像"风控认了本机"。这里只喊一次，避免刷屏。
-            _WARNED["random_uskey"] = True
-            sys.stderr.write("[marvis_ext] 出票失败 -> 改用随机 uskey(%d 字节)，上游必然 403；"
-                             "先看 cap/uskey.py 的 status() 排查通道\n" % nbytes)
+        if not ticket:
+            # 不再退回随机票：随机 uskey 必然被上游 403 4100404，用户只会看到「被风控」，
+            # 实际是出票通道坏了。宁可明确失败。
+            sys.stderr.write("[marvis_ext] 出票失败（backend=%s），不再用随机 uskey 兜底；"
+                             "先看 cap/uskey.py 的 status() 排查通道\n"
+                             % ((cfg.get("uskey_backend") or "auto"),))
             sys.stderr.flush()
+            raise MarvisExtError("出票失败：uskey 通道没有返回票据（backend=%s）"
+                                 % (cfg.get("uskey_backend") or "auto"))
     ext.update({
         "osVersion": cfg.get("marvis_os_version") or CLIENT_OS_VERSION,
         "guid": guid or "",

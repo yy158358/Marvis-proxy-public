@@ -91,24 +91,58 @@ function detailBody(a) {
   const todayText = t.requests
     ? `${fmtInt(t.requests)} 次 · 输入 ${fmtTok(t.prompt)} · 输出 ${fmtTok(t.completion)} · 消耗 ${fmtPts(t.spend)}`
     : (t.requests === undefined ? '读取中…' : '今日还没有请求');
+  const probeRow = (() => {
+    const pr = probeCache[String(a.id)];
+    if (!pr) return [];
+    const text = pr.ok
+      ? `${pr.status} · ${fmtInt(pr.ms)}ms（${fmtTime(pr.at)}）`
+      : `${pr.msg || '失败'}（${fmtTime(pr.at)}）`;
+    return [['最近探活', text, pr.ok ? 'wide is-probe' : 'wide is-probe is-probe-bad']];
+  })();
+  /* 每个格子：k 是标签、v 是值，第三位控制附加类（wide=整行、mono=等宽）。
+     手机上一行放两格，长文本（用量/额度/指纹/凭证）占整行，比原来一列到底短一半。 */
   const items = [
-    ['状态', (STATE_LABEL[a.status] || a.status) + (a.current ? ' · 当前在岗' : '')],
-    ['今日用量', todayText],
-    ['池内额度', walletText],
-    ['上次使用', a.last_used ? `${fmtTime(a.last_used)}（${fmtAgo(a.last_used)}）` : '从未使用'],
-    ['在途请求', String(a.inflight === undefined ? 0 : a.inflight)],
+    ...probeRow,
+    ['状态', (STATE_LABEL[a.status] || a.status) + (a.current ? ' · 在岗' : '')],
     ['剩余有效期', expText + (a.expiry_warn ? ` · ${a.expiry_warn}` : '')],
+    ['在途请求', String(a.inflight === undefined ? 0 : a.inflight)],
     ['成功 / 失败', `${fmtInt(a.ok_count)} / ${fmtInt(a.fail_count)}`],
-    ['设备指纹', q36 || '未单独设置，沿用全局', true],
-    ['凭证', `token ${fmtInt(a.token_len)} 字符 · ${a.has_refresh ? '有 refresh' : '无 refresh'}`],
+    ['上次使用', a.last_used ? `${fmtTime(a.last_used)}（${fmtAgo(a.last_used)}）` : '从未使用', 'wide'],
+    ['今日用量', todayText, 'wide'],
+    ['池内额度', walletText, 'wide'],
+    ['设备指纹', q36 || '未单独设置，沿用全局', 'wide mono q36'],
+    ['凭证', `token ${fmtInt(a.token_len)} 字符 · ${a.has_refresh ? '有 refresh' : '无 refresh'}`, 'wide'],
   ];
   return h(`<div class="acc-detail">
-      <dl class="acc-dl">${items.map(([k, v, sponge]) => `<dt>${esc(k)}</dt><dd${k === '设备指纹' ? ' class="is-mono"' : ''}>${esc(v)}${sponge ? `<button class="acc-q36-refresh" data-act="rotate-qimei" data-id="${a.id}" title="换一枚设备码（生成新的设备指纹后重新探活）" aria-label="换设备码"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.9-4.2"/><path d="M13.5 2.2v3.1h-3.1"/></svg></button>` : ''}</dd>`).join('')}</dl>
+      <div class="acc-kv-list">${items.map(([k, v, cls]) => `<div class="acc-kv${cls ? ' ' + cls : ''}"><span class="k">${esc(k)}</span><span class="v">${esc(v)}${cls && cls.includes('q36') ? `<button class="acc-q36-refresh" data-act="rotate-qimei" data-id="${a.id}" title="换一枚设备码（生成新的设备指纹后重新探活）" aria-label="换设备码"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.9-4.2"/><path d="M13.5 2.2v3.1h-3.1"/></svg></button>` : ''}</span></div>`).join('')}</div>
       <div class="acc-detail-note">
         <span class="acc-detail-note-label">备注</span>
         <span class="acc-detail-note-text">${esc(a.note || '—')}</span>
       </div>
     </div>`);
+}
+
+/* 探活结果写到弹窗里：不依赖整页重绘，点完立刻能看到 */
+function showProbeRow(id) {
+  /* 探活结果写进 probeCache，任何一次重绘（paint → refreshOpenDetail）都会把它渲染成
+     第一格；这里只做「不等重绘、立刻显示」，直接改已打开弹窗里那一格。 */
+  const pr = probeCache[String(id)];
+  const bodyEl = document.getElementById('modal-body');
+  if (!pr || !bodyEl) return;
+  const list = bodyEl.querySelector('.acc-kv-list');
+  if (!list) return;
+  const text = pr.ok
+    ? `${pr.status} · ${fmtInt(pr.ms)}ms（${fmtTime(pr.at)}）`
+    : `${pr.msg || '失败'}（${fmtTime(pr.at)}）`;
+  let cell = list.querySelector('.acc-kv.is-probe');
+  if (!cell) {
+    cell = document.createElement('div');
+    cell.innerHTML = '<span class="k">最近探活</span><span class="v"></span>';
+    list.insertBefore(cell, list.firstChild);
+  }
+  cell.className = 'acc-kv wide is-probe' + (pr.ok ? '' : ' is-probe-bad');
+  const v = cell.querySelector('.v');
+  if (v) v.textContent = text;
 }
 
 /* 详情弹窗里「设备指纹」后面的刷新图标：换一枚新设备码 */
@@ -132,6 +166,7 @@ document.addEventListener('click', async (e) => {
 });
 
 
+let probeCache = {};   // id -> {status, ms, actual_model, at, ok, msg}
 let rowsCacheRef = () => [];
 let reloadRef = () => {};
 let detailOpen = null;   // 当前详情弹窗对应的账号 id
@@ -166,6 +201,34 @@ function openDetail(id) {
         btn.disabled = true;
         try { await api.post(`/admin/accounts/${a.id}/use`, {}); toast(`已切到 #${a.id}`, 'good'); closeModal(); await reloadRef(); }
         catch (e) { fail(e, btn); }
+      },
+    },
+    {
+      label: '探活',
+      onClick: async (btn) => {
+        btn.disabled = true;
+        const label = btn.textContent;
+        btn.textContent = '探测中…';
+        try {
+          const r = await api.post(`/admin/accounts/${a.id}/probe`, {});
+          const pr = (r && r.probe) || {};
+          probeCache[String(a.id)] = {
+            ok: pr.ok !== false,
+            status: pr.status || 0,
+            ms: pr.ms || 0,
+            actual_model: pr.actual_model || '',
+            msg: pr.msg || pr.code || '',
+            at: Math.floor(Date.now() / 1000),
+          };
+          if (probeCache[String(a.id)].ok) {
+            toast(`#${a.id} 探活 ${pr.status} · ${fmtInt(pr.ms)}ms`, 'good');
+          } else {
+            toast(`#${a.id} 探活失败：${pr.msg || pr.code || '未知原因'}`, 'bad');
+          }
+          showProbeRow(a.id);
+          try { await reloadRef(); } catch (_) { /* 列表刷新失败不影响弹窗里的结果 */ }
+        } catch (e) { fail(e, btn); }
+        finally { btn.textContent = label; btn.disabled = false; }
       },
     },
     {
@@ -354,6 +417,20 @@ export default {
         const res = r.results || [];
         const secs = ((r.ms || 0) / 1000).toFixed(1);
         const at = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        /* 一键探测的结果直接记进 probeCache：之后点开任一账号详情，
+           「最近探活」那一格就是这次的结果，不用再单独点一次探活。 */
+        const stamp = Math.floor(Date.now() / 1000);
+        for (const x of res) {
+          probeCache[String(x.id)] = {
+            ok: x.ok !== false,
+            status: x.status || 0,
+            ms: x.ms || 0,
+            actual_model: x.actual_model || '',
+            msg: x.msg || x.code || '',
+            at: stamp,
+          };
+        }
+        if (res.length && detailOpen) refreshOpenDetail();
         if (!res.length) {
           sayBubble('池子里还没有号', 'bad', 2000);
         } else if (res.every((x) => x.ok)) {
