@@ -298,9 +298,9 @@ def _pad16(b):
     （2 字节）与 field 500 的 varint 0（3 字节）凑任意长度，两者都是未使用字段，
     解析器会当作未知字段跳过。
     """
-    need = (-len(b)) % 16
-    if need == 0:
-        return b
+    # need == 0 也要补满 16 字节：服务端会无条件剥掉末尾那一块，
+    # 长度正好对齐时若原样发出去，最后 16 字节真实数据会被当成填充丢掉（-11）。
+    need = (-len(b)) % 16 or 16
     if need == 9:
         # 官方样本就是这个形状：field 6 varint 9 + field 1 fixed64(8 个 0x09)
         return b + b"\x09" * 9

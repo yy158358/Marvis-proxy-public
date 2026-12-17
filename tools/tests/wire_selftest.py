@@ -141,7 +141,8 @@ def _scratch(tag):
 
 
 def main():
-    model = "deepseek-v4-1-flash-261017"
+    # 默认模型 = 表里第一条（顺序会变，别写死）
+    model = (_models()["aliases"] or [{}])[0].get("name") or "deepseek-v4-1-flash-261017"
     for agent_id, plant_fn in sorted(CASES.items()):
         tmp = _scratch(agent_id)
         try:
