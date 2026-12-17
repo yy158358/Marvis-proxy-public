@@ -99,17 +99,38 @@ function detailBody(a) {
     ['在途请求', String(a.inflight === undefined ? 0 : a.inflight)],
     ['剩余有效期', expText + (a.expiry_warn ? ` · ${a.expiry_warn}` : '')],
     ['成功 / 失败', `${fmtInt(a.ok_count)} / ${fmtInt(a.fail_count)}`],
-    ['设备指纹', q36 || '未单独设置，沿用全局'],
+    ['设备指纹', q36 || '未单独设置，沿用全局', true],
     ['凭证', `token ${fmtInt(a.token_len)} 字符 · ${a.has_refresh ? '有 refresh' : '无 refresh'}`],
   ];
   return h(`<div class="acc-detail">
-      <dl class="acc-dl">${items.map(([k, v]) => `<dt>${esc(k)}</dt><dd${k === '设备指纹' ? ' class="is-mono"' : ''}>${esc(v)}</dd>`).join('')}</dl>
+      <dl class="acc-dl">${items.map(([k, v, sponge]) => `<dt>${esc(k)}</dt><dd${k === '设备指纹' ? ' class="is-mono"' : ''}>${esc(v)}${sponge ? `<button class="acc-q36-refresh" data-act="rotate-qimei" data-id="${a.id}" title="换一枚设备码（生成新的设备指纹后重新探活）" aria-label="换设备码"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.9-4.2"/><path d="M13.5 2.2v3.1h-3.1"/></svg></button>` : ''}</dd>`).join('')}</dl>
       <div class="acc-detail-note">
         <span class="acc-detail-note-label">备注</span>
         <span class="acc-detail-note-text">${esc(a.note || '—')}</span>
       </div>
     </div>`);
 }
+
+/* 详情弹窗里「设备指纹」后面的刷新图标：换一枚新设备码 */
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.acc-q36-refresh');
+  if (!btn || btn.disabled) return;
+  const id = btn.dataset.id;
+  btn.disabled = true;
+  btn.classList.add('is-busy');
+  try {
+    const r = await api.post(`/admin/accounts/${id}/rotate_qimei`, {});
+    const q = String(r.qimei36 || '');
+    toast(`#${id} 设备码已更换 · ${q.slice(0, 6)}…${q.slice(-4)}`, 'good');
+    await reloadRef();
+  } catch (err) {
+    toastError(err);
+    btn.disabled = false;
+  } finally {
+    btn.classList.remove('is-busy');
+  }
+});
+
 
 let rowsCacheRef = () => [];
 let reloadRef = () => {};

@@ -583,11 +583,17 @@ def account_action(ctx, account_id, action, body=None):
             raise AdminError(400, "qimei36 必须是 36 位十六进制（留空表示用全局值）")
         ctx["store"].x("UPDATE accounts SET qimei36=? WHERE id=?", (q36.lower(), account_id))
         return {"ok": True, "qimei36": q36.lower()}
+    if action == "rotate_qimei":
+        # 换一枚新设备码（控制台按钮 / 风控自愈的手动版本）。生成器缺失或上游拒绝时 503。
+        newq = pool.rotate_qimei36(account_id)
+        if not newq:
+            raise AdminError(503, "生成设备码失败（缺 tools/qimei36_gen.py 或上游拒绝），稍后再试")
+        return {"ok": True, "qimei36": newq}
     if action == "note":
         note = str((body or {}).get("note") or "").strip()[:200]
         ctx["store"].x("UPDATE accounts SET note=? WHERE id=?", (note, account_id))
         return {"ok": True, "note": note}
-    raise AdminError(400, "未知动作：%s（use/probe/refresh/disable/enable/delete/note/qimei）" % action)
+    raise AdminError(400, "未知动作：%s（use/probe/refresh/disable/enable/delete/note/qimei/rotate_qimei）" % action)
 
 
 # ---------------- 其它 ----------------

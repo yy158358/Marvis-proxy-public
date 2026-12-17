@@ -63,5 +63,6 @@
   "slot_probe_timeout": 45,
   "wire_model": "",
   "image_prompt_hints": true,
-  "config_path": ""
+  "config_path": "",
+  "risk_rotate_qimei": true
 }

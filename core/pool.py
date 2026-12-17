@@ -41,6 +41,34 @@ def _load_qimei_generator():
     _GEN_CACHE.append(mod)
     return mod
 
+def _gen_qimei36(budget=45.0):
+    """生成一枚新设备指纹。没有生成器或预算内拿不到时返回空串。
+
+    服务端偶发 ``code=-11``（临时拒绝、或填充帧没对齐的老客户端），重试比
+    直接放弃划算；但每次 fetch 是一次真实 HTTP，必须守住总预算：
+    加号在后台线程里跑，风控自愈则压在用户请求上，都不能无限等。
+    """
+    gen = _load_qimei_generator()
+    if gen is None:
+        sys.stderr.write("[pool] 没有 tools/qimei36_gen.py，无法生成设备指纹\n")
+        return ""
+    deadline = time.time() + max(3.0, float(budget))
+    last = None
+    for attempt in range(3):
+        left = deadline - time.time()
+        if left <= 1.5:                      # 剩这点时间连一次请求都不够，别开
+            break
+        try:
+            q36 = gen.fetch(timeout=int(min(15, left)))
+            if q36:
+                return str(q36).strip()
+        except Exception as e:
+            last = e
+        time.sleep(min(1.0 + attempt, max(0.0, deadline - time.time() - 1.0)))
+    if last is not None:
+        sys.stderr.write("[pool] 生成设备指纹失败：%r\n" % (last,))
+    return ""
+
 
 class Pool(object):
     def __init__(self, store, config):
@@ -93,25 +121,10 @@ class Pool(object):
 
         def work():
             try:
-                gen = _load_qimei_generator()
-                if gen is None:
-                    sys.stderr.write("[pool] 没有 tools/qimei36_gen.py，账号 #%d 不分配设备指纹\n"
-                                     % account_id)
-                    return
                 t0 = time.time()
-                q36 = ""
-                last = None
-                for attempt in range(3):        # 服务端偶发 -11，重试比放弃划算
-                    try:
-                        q36 = gen.fetch()
-                        if q36:
-                            break
-                    except Exception as e:
-                        last = e
-                        time.sleep(1.0 + attempt)
+                q36 = _gen_qimei36()
                 if not q36:
-                    sys.stderr.write("[pool] 账号 #%d 分配设备指纹失败：%r（回退全局值）\n"
-                                     % (account_id, last))
+                    sys.stderr.write("[pool] 账号 #%d 分配设备指纹失败（回退全局值）\n" % account_id)
                     return
                 self.store.x("UPDATE accounts SET qimei36=? WHERE id=?", (q36, account_id))
                 sys.stderr.write("[pool] 账号 #%d 分配设备指纹 %s（%.1fs）\n"
@@ -127,6 +140,22 @@ class Pool(object):
         t.daemon = True
         self._q36_threads[account_id] = t
         t.start()
+
+    def rotate_qimei36(self, account_id, budget=12.0):
+        """同步换一枚设备指纹，返回新值；失败返回空串（调用方决定是否继续用旧值）。
+
+        两个用途：控制台的「换设备码」按钮，以及上游 403/4100404 风控时的
+        自愈重试——同一枚指纹被风控之后再敲门没有意义，换一台"设备"才有。
+        """
+        t0 = time.time()
+        q36 = _gen_qimei36(budget)
+        if not q36:
+            sys.stderr.write("[pool] 账号 #%d 换设备码失败（保留原值）\n" % account_id)
+            return ""
+        self.store.x("UPDATE accounts SET qimei36=? WHERE id=?", (q36, account_id))
+        sys.stderr.write("[pool] 账号 #%d 换设备码 %s（%.1fs）\n"
+                         % (account_id, q36, time.time() - t0))
+        return q36
 
     def wait_qimei36(self, account_id, timeout=8.0):
         """等后台分配完成（加号后紧接着探活要用对指纹）。超时返回当前值（可能为空）。"""

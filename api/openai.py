@@ -583,6 +583,25 @@ def chat(ctx, body, client_key):
     payload = chat_cap.body(slot, messages, want_stream, level=grd_level, ctx=ctx, **kw)
     # dev_ext: None=跟配置；True=这次强制补 Ual-Access-MarvisExt（风控 4100404 的自愈路径）
     dev_ext = None
+    # 风控自愈：4100404 二次命中时先换一枚设备指纹再重试，换过仍失败才整池暂停
+    q36_rotated = False
+
+    def _rotate_qimei(stream_flag):
+        """换设备码并刷新手里的账号行。返回 True 表示换好了、可以重试。"""
+        nonlocal acc, q36_rotated
+        if q36_rotated or not config.get("risk_rotate_qimei", True):
+            return False
+        q36_rotated = True
+        newq = pool.rotate_qimei36(acc["id"])
+        if not newq:
+            return False
+        fresh = pool.get(acc["id"])
+        if fresh is not None:
+            acc = fresh
+        sys.stderr.write("[risk] 4100404 → 账号 #%d 换设备码 %s 后重试%s\n"
+                         % (acc["id"], newq, "（流式）" if stream_flag else ""))
+        sys.stderr.flush()
+        return True
     # 循环里处理四类重试：401 续期、403 护栏升级、403 风控补设备头、预算不足重算
     for attempt in range(1, 7):
         try:
@@ -618,8 +637,11 @@ def chat(ctx, body, client_key):
                         sys.stderr.write("[device] 403 4100404 风控 → 补发 Ual-Access-MarvisExt 重试（流式）\n")
                         sys.stderr.flush()
                         continue
+                    if st == 403 and _code_of(raw_err) == "4100404" and _rotate_qimei(True):
+                        dev_ext = True
+                        continue
                     if st == 403 and _code_of(raw_err) == "4100404":
-                        # 补过 Ual-Access-MarvisExt 之后还是风控码 → 这不是单账号问题，整池暂停
+                        # 补过设备头、又换过设备码（或换码被关掉/没换成）仍是风控码 → 不是单账号问题，整池暂停
                         _until = risk_cap.pause(config.get("risk_pause_sec") or 900,
                                                 "403/4100404")
                         sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s（流式）\n"
@@ -697,8 +719,11 @@ def chat(ctx, body, client_key):
             sys.stderr.write("[device] 403 4100404 风控 → 补发 Ual-Access-MarvisExt 重试\n")
             sys.stderr.flush()
             continue
+        if status == 403 and _code_of(raw) == "4100404" and _rotate_qimei(False):
+            dev_ext = True
+            continue
         if status == 403 and _code_of(raw) == "4100404":
-            # 补过设备头之后仍是风控码 → 整池暂停，别再去敲门
+            # 补过设备头、换过设备码仍是风控码 → 整池暂停，别再去敲门
             _until = risk_cap.pause(config.get("risk_pause_sec") or 900, "403/4100404")
             sys.stderr.write("[risk] 4100404 二次命中 → 池内暂停到 %s\n" % iso(_until))
             sys.stderr.flush()
