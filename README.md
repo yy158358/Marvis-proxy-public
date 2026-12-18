@@ -19,7 +19,7 @@
 ## 下载统计
 
 <!-- stats-chart:start -->
-![每日累计下载](https://quickchart.io/chart?c=%7B%22type%22%3A%22line%22%2C%22data%22%3A%7B%22labels%22%3A%5B%2212-12%22%2C%2212-13%22%2C%2212-14%22%2C%2212-15%22%2C%2212-16%22%2C%2212-17%22%2C%2212-18%22%5D%2C%22datasets%22%3A%5B%7B%22label%22%3A%22%E7%B4%AF%E8%AE%A1%E4%B8%8B%E8%BD%BD%22%2C%22data%22%3A%5B626%2C661%2C728%2C746%2C824%2C870%2C957%5D%2C%22borderColor%22%3A%22%231f6feb%22%2C%22backgroundColor%22%3A%22rgba%2831%2C111%2C235%2C0.12%29%22%2C%22fill%22%3Atrue%2C%22tension%22%3A0.3%2C%22borderWidth%22%3A2%2C%22pointRadius%22%3A2%7D%5D%7D%2C%22options%22%3A%7B%22legend%22%3A%7B%22display%22%3Afalse%7D%2C%22plugins%22%3A%7B%22datalabels%22%3A%7B%22display%22%3Afalse%7D%7D%2C%22scales%22%3A%7B%22yAxes%22%3A%5B%7B%22ticks%22%3A%7B%22beginAtZero%22%3Afalse%7D%7D%5D%7D%7D%7D&w=760&h=280&bkg=white&f=png)
+![每日累计下载](https://quickchart.io/chart?c=%7B%22type%22%3A%22line%22%2C%22data%22%3A%7B%22labels%22%3A%5B%2212-12%22%2C%2212-13%22%2C%2212-14%22%2C%2212-15%22%2C%2212-16%22%2C%2212-17%22%2C%2212-18%22%5D%2C%22datasets%22%3A%5B%7B%22label%22%3A%22%E7%B4%AF%E8%AE%A1%E4%B8%8B%E8%BD%BD%22%2C%22data%22%3A%5B626%2C661%2C728%2C746%2C824%2C870%2C973%5D%2C%22borderColor%22%3A%22%231f6feb%22%2C%22backgroundColor%22%3A%22rgba%2831%2C111%2C235%2C0.12%29%22%2C%22fill%22%3Atrue%2C%22tension%22%3A0.3%2C%22borderWidth%22%3A2%2C%22pointRadius%22%3A2%7D%5D%7D%2C%22options%22%3A%7B%22legend%22%3A%7B%22display%22%3Afalse%7D%2C%22plugins%22%3A%7B%22datalabels%22%3A%7B%22display%22%3Afalse%7D%7D%2C%22scales%22%3A%7B%22yAxes%22%3A%5B%7B%22ticks%22%3A%7B%22beginAtZero%22%3Afalse%7D%7D%5D%7D%7D%7D&w=760&h=280&bkg=white&f=png)
 <!-- stats-chart:end -->
 
 ## 界面
